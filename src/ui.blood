@@ -431,6 +431,16 @@ fn task_row(store: Store, id: i64, selected: bool, today: str) -> (str, bool, bo
     }
 }
 
+fn menu_button(mut v: tui.View<Msg>, key: str, label: str, msg: Msg, isActive: bool) {
+    let th = v.theme()
+    let subdued = th.ink(ui.tokens.Ink.Quiet).foreground
+    if isActive {
+        v.button(key, label, msg, .{ emphasis: .Secondary, bold: true, foreground: th.text.foreground })
+    } else {
+        v.button(key, label, msg, .{ emphasis: .Secondary, foreground: subdued })
+    }
+}
+
 fn draw(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
     let count_open = count_open_roots(s.store)
     let count_done = count_done_tasks(s.store)
@@ -467,22 +477,31 @@ fn draw(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         }
         // Status / help
         v.text_untrusted(s.status_msg, .{ dim: true })
+        let add_on = s.mode == Mode.Add
+        let edit_on = s.mode == Mode.Edit
+        let del_on = s.mode == Mode.ConfirmDelete
+        let help_on = s.mode == Mode.Help
+        let detail_on = s.detail
+        // Action row 1: tab-specific primary actions (fuller labels)
         v.row(tui.Box { gap: 1 }) { mut v =>
             if match s.tab { Tab.Review => true, _ => false } {
-                v.button("rev-export", "Export .md (E)", Msg.ExportReview, .{ emphasis: .Secondary })
+                menu_button(mut v, "rev-export", "Export .md (E)", Msg.ExportReview, false)
             } else {
-                v.button("cmd-add", "Add (a)", Msg.DoAdd, .{ emphasis: .Secondary })
-                v.button("cmd-sub", "Subtask (s)", Msg.DoSubtask, .{ emphasis: .Secondary })
-                v.button("cmd-done", "Done/Reopen (d)", Msg.DoToggle, .{ emphasis: .Secondary })
-                v.button("cmd-edit", "Edit (e)", Msg.DoEdit, .{ emphasis: .Secondary })
-                v.button("cmd-del", "Delete (x)", Msg.DoDelete, .{ emphasis: .Secondary })
+                menu_button(mut v, "cmd-add", "Add (a)", Msg.DoAdd, add_on)
+                menu_button(mut v, "cmd-sub", "Subtask (s)", Msg.DoSubtask, false)
+                menu_button(mut v, "cmd-done", "Done/Reopen (d)", Msg.DoToggle, false)
+                menu_button(mut v, "cmd-edit", "Edit (e)", Msg.DoEdit, edit_on)
+                menu_button(mut v, "cmd-del", "Delete (x)", Msg.DoDelete, del_on)
             }
-            v.button("cmd-undo", "Undo close (u)", Msg.UndoClose, .{ emphasis: .Secondary })
-            v.button("cmd-detail", if s.detail { "Details (i): on" } else { "Details (i): off" }, Msg.ToggleDetail, .{ emphasis: .Secondary })
-            v.button("cmd-sort", "Sort: ${sort_name(s.sort)}", Msg.CycleSort, .{ emphasis: .Secondary })
-            v.button("cmd-refresh", "Refresh", Msg.DoRefresh, .{ emphasis: .Secondary })
-            v.button("cmd-help", "Help (?)", Msg.ToggleHelp, .{ emphasis: .Secondary })
-            v.button("cmd-quit", "Quit (q)", Msg.DoQuit, .{ emphasis: .Secondary })
+        }
+        // Action row 2: global actions
+        v.row(tui.Box { gap: 1 }) { mut v =>
+            menu_button(mut v, "cmd-undo", "Undo close (u)", Msg.UndoClose, false)
+            menu_button(mut v, "cmd-detail", "Details (i)", Msg.ToggleDetail, detail_on)
+            menu_button(mut v, "cmd-sort", "Sort: ${sort_name(s.sort)}", Msg.CycleSort, false)
+            menu_button(mut v, "cmd-refresh", "Refresh", Msg.DoRefresh, false)
+            menu_button(mut v, "cmd-help", "Help (?)", Msg.ToggleHelp, help_on)
+            menu_button(mut v, "cmd-quit", "Quit (q)", Msg.DoQuit, false)
         }
         v.text("↑/↓ move  PgUp/PgDn page  i details  / filter  ? help   |   ! overdue (red)  * due today (amber)", .{ dim: true })
     }
