@@ -3,7 +3,6 @@
 A small terminal task tracker (TUI) ported to [Blood](https://blood.dev) from the original Python/Textual version.
 
 - Data lives at `~/.task_tracker/tasks.db` (SQLite). Override the directory with `TASK_TRACKER_DIR`.
-- If no DB exists yet, a legacy `tasks.json` in the same directory is imported automatically.
 - One level of subtasks (a task may have subtasks; subtasks can't have subtasks).
 - Fields: title, description (multi-line), tags, priority (low/med/high), due date, status (open/done), created/closed timestamps.
 
@@ -146,6 +145,5 @@ All source files share the `app` namespace:
 
 ## Notes
 
-- Feature-parity port of the original Python CLI tracker (`/Users/paul/projects/python/cli_task_tracker`), plus search, filters, sorting, undo, and review export.
 - Storage uses SQLite (`tasks.db`) via Blood's `bsqlite` package, with the same schema/data model as the original.
 - Built with Blood's `tui` and `terminal` packages.
