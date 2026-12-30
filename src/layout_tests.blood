@@ -42,20 +42,20 @@ test "due today uses warning ink and overdue uses danger ink" {
     let danger = th.ink(ui.tokens.Ink.Danger).foreground
     let warn = th.ink(ui.tokens.Ink.Warn).foreground
     let ok = th.ink(ui.tokens.Ink.Ok).foreground
-    let accent = th.ink(ui.tokens.Ink.Accent).foreground
+    let text = th.ink(ui.tokens.Ink.Text).foreground
     let inherited = ui.tokens.PackedColor.default()
     assert danger != warn
     assert warn != ok
-    assert warn != accent
+    assert warn != text
 
-    assert row_foreground(th, false, false, false, true) == warn   // due today: amber warning
-    assert row_foreground(th, false, false, true, false) == danger // overdue: red
-    assert row_foreground(th, true, false, false, true) == warn    // selected due today stays amber
-    assert row_foreground(th, true, false, true, false) == danger  // selected overdue stays red
-    assert row_foreground(th, true, false, false, false) == accent // selected normal: accent
-    assert row_foreground(th, false, false, false, false) == inherited
-    assert row_foreground(th, false, true, false, false) == inherited
-    assert row_foreground(th, false, true, false, true) == inherited // done rows aren't highlighted
+    assert row_foreground(th, RowFlags { is_sel: false, is_done: false, is_overdue: false, is_today: true }) == warn   // due today: amber warning
+    assert row_foreground(th, RowFlags { is_sel: false, is_done: false, is_overdue: true, is_today: false }) == danger // overdue: red
+    assert row_foreground(th, RowFlags { is_sel: true, is_done: false, is_overdue: false, is_today: true }) == warn    // selected due today stays amber
+    assert row_foreground(th, RowFlags { is_sel: true, is_done: false, is_overdue: true, is_today: false }) == danger  // selected overdue stays red
+    assert row_foreground(th, RowFlags { is_sel: true, is_done: false, is_overdue: false, is_today: false }) == text // selected normal: default text ink
+    assert row_foreground(th, RowFlags { is_sel: false, is_done: false, is_overdue: false, is_today: false }) == inherited
+    assert row_foreground(th, RowFlags { is_sel: false, is_done: true, is_overdue: false, is_today: false }) == inherited
+    assert row_foreground(th, RowFlags { is_sel: false, is_done: true, is_overdue: false, is_today: true }) == inherited // done rows aren't highlighted
 
     let th16 = tui.Theme.dark(std.sys.ColorDepth.C16)
     assert th16.ink(ui.tokens.Ink.Warn).foreground != th16.ink(ui.tokens.Ink.Danger).foreground

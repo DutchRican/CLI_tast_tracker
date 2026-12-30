@@ -498,18 +498,26 @@ fn draw(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
-priv fn row_foreground(th: tui.Theme, is_sel: bool, is_done: bool, is_overdue: bool, is_today: bool) -> ui.tokens.PackedColor {
+@derive(Copy)
+pub struct RowFlags {
+    pub is_sel: bool,
+    pub is_done: bool,
+    pub is_overdue: bool,
+    pub is_today: bool,
+}
+
+priv fn row_foreground(th: tui.Theme, flags: RowFlags) -> ui.tokens.PackedColor {
     let danger = th.ink(ui.tokens.Ink.Danger).foreground
     let warn = th.ink(ui.tokens.Ink.Warn).foreground
-    let accent = th.ink(ui.tokens.Ink.Accent).foreground
+    let text = th.ink(ui.tokens.Ink.Text).foreground
     let inherited = ui.tokens.PackedColor.default()
-    if is_sel {
-        if is_overdue { danger } else if is_today { warn } else { accent }
-    } else if is_done {
+    if flags.is_sel {
+        if flags.is_overdue { danger } else if flags.is_today { warn } else { text }
+    } else if flags.is_done {
         inherited
-    } else if is_overdue {
+    } else if flags.is_overdue {
         danger
-    } else if is_today {
+    } else if flags.is_today {
         warn
     } else {
         inherited
@@ -563,11 +571,19 @@ fn draw_task_list(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         let is_overdue = row.2
         let is_today = row.3
         let key = "task-${id}"
-        let fg = row_foreground(th, is_sel, is_done, is_overdue, is_today)
-        let emphasis: tui.Emphasis = if is_sel { .Primary } else { .Secondary }
-        let bold = is_sel || is_overdue || is_today
-        let dim = !is_sel && is_done
-        v.button(key, line, Msg.Select { id: id }, .{ emphasis: emphasis, bold: bold, dim: dim, foreground: fg })
+        let flags = RowFlags { is_sel: is_sel, is_done: is_done, is_overdue: is_overdue, is_today: is_today }
+        let fg = row_foreground(th, flags)
+        if is_sel {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Primary, bold: true, foreground: fg })
+        } else if is_done {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, dim: true })
+        } else if is_overdue {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, bold: true, foreground: fg })
+        } else if is_today {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, bold: true, foreground: fg })
+        } else {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary })
+        }
         i += 1
     }
 
