@@ -11,13 +11,46 @@ A small terminal task tracker (TUI) ported to [Blood](https://blood.dev) from th
 
 - `blood` compiler (built and tested with 0.0.28)
 
-## Run, build, verify
+## Build & install
+
+Build a standalone binary named `tt` in the project directory:
 
 ```bash
-blood run          # build and launch the TUI
-blood build        # produce ./app
-./app
+blood build -o tt       # produces ./tt (add --release for an optimized build)
+./tt                    # launch the TUI
 ```
+
+Or build and launch directly without installing:
+
+```bash
+blood run
+```
+
+To make `tt` available from any terminal, copy the binary onto your `PATH`:
+
+```bash
+# User-local install (no sudo needed)
+mkdir -p ~/.local/bin
+install -m 755 ./tt ~/.local/bin/tt
+
+# If ~/.local/bin isn't on your PATH yet (zsh):
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+exec zsh
+```
+
+Alternatives:
+
+```bash
+# System-wide install (requires sudo, on the default macOS/Linux PATH)
+sudo install -m 755 ./tt /usr/local/bin/tt
+
+# Apple Silicon + Homebrew: /opt/homebrew/bin is already on PATH
+install -m 755 ./tt /opt/homebrew/bin/tt
+```
+
+Check the install with `command -v tt`, then run `tt` from any directory.
+
+## Verify
 
 ```bash
 blood test         # run the test suite (src/*_tests.blood)

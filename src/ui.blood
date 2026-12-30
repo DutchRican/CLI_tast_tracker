@@ -498,11 +498,26 @@ fn draw(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
+priv fn row_foreground(th: tui.Theme, is_sel: bool, is_done: bool, is_overdue: bool, is_today: bool) -> ui.tokens.PackedColor {
+    let danger = th.ink(ui.tokens.Ink.Danger).foreground
+    let warn = th.ink(ui.tokens.Ink.Warn).foreground
+    let accent = th.ink(ui.tokens.Ink.Accent).foreground
+    let inherited = ui.tokens.PackedColor.default()
+    if is_sel {
+        if is_overdue { danger } else if is_today { warn } else { accent }
+    } else if is_done {
+        inherited
+    } else if is_overdue {
+        danger
+    } else if is_today {
+        warn
+    } else {
+        inherited
+    }
+}
+
 fn draw_task_list(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
     let th = v.theme()
-    let danger = th.ink(ui.tokens.Ink.Danger).foreground
-    let warn_ink = th.ink(ui.tokens.Ink.Warn).foreground
-    let accent = th.ink(ui.tokens.Ink.Accent).foreground
     let ids = visible_task_ids(s)
     let min_h: u64 = 8
     if ids.len() == 0 {
@@ -548,17 +563,11 @@ fn draw_task_list(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
         let is_overdue = row.2
         let is_today = row.3
         let key = "task-${id}"
-        if is_sel {
-            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Primary, bold: true, foreground: if is_overdue { danger } else if is_today { warn_ink } else { accent } })
-        } else if is_done {
-            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, dim: true })
-        } else if is_overdue {
-            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, bold: true, foreground: danger })
-        } else if is_today {
-            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, bold: true, foreground: warn_ink })
-        } else {
-            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary })
-        }
+        let fg = row_foreground(th, is_sel, is_done, is_overdue, is_today)
+        let emphasis: tui.Emphasis = if is_sel { .Primary } else { .Secondary }
+        let bold = is_sel || is_overdue || is_today
+        let dim = !is_sel && is_done
+        v.button(key, line, Msg.Select { id: id }, .{ emphasis: emphasis, bold: bold, dim: dim, foreground: fg })
         i += 1
     }
 
