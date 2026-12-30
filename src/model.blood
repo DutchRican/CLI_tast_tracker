@@ -1,0 +1,156 @@
+namespace app
+
+// ===================== data model =====================
+
+@derive(std.Json)
+pub struct Task {
+    id: i64,
+    parent_id: i64, // 0 = none
+    title: str,
+    description: str,
+    tags: str,
+    priority: str, // "", "low", "med", "high"
+    due_date: str, // "" or YYYY-MM-DD
+    status: str,   // "open" | "done"
+    created_at: str,
+    closed_at: str,
+}
+
+@derive(std.Json)
+pub struct Store {
+    next_id: i64,
+    tasks: Vec<Task>,
+}
+
+pub fn empty_store() -> Store {
+    Store { next_id: 1, tasks: Vec.new<Task>() }
+}
+
+pub fn clone_task(t: Task) -> Task {
+    Task {
+        id: t.id,
+        parent_id: t.parent_id,
+        title: t.title.clone(),
+        description: t.description.clone(),
+        tags: t.tags.clone(),
+        priority: t.priority.clone(),
+        due_date: t.due_date.clone(),
+        status: t.status.clone(),
+        created_at: t.created_at.clone(),
+        closed_at: t.closed_at.clone(),
+    }
+}
+
+// ===================== store operations =====================
+
+pub fn find_task_index(store: Store, id: i64) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.tasks.len() {
+        if store.tasks[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn task_exists(store: Store, id: i64) -> bool {
+    match find_task_index(store, id) { .Some(_) => true, .None => false }
+}
+
+pub fn get_task_clone(store: Store, id: i64) -> Option<Task> {
+    match find_task_index(store, id) {
+        .Some(ix) => .Some(clone_task(store.tasks[ix])),
+        .None => .None,
+    }
+}
+
+pub fn create_task(mut store: Store, move title: str, move description: str, tags: str, move priority: str, move due_date: str, parent_id: i64) -> i64 needs { std.sys.Clock } {
+    let id = store.next_id
+    store.next_id = store.next_id + 1
+    let t = Task {
+        id: id,
+        parent_id: parent_id,
+        title: title,
+        description: description,
+        tags: normalize_tags(tags),
+        priority: priority,
+        due_date: due_date,
+        status: "open",
+        created_at: now_iso(),
+        closed_at: "",
+    }
+    store.tasks.push(move t)
+    id
+}
+
+pub fn update_task(mut store: Store, id: i64, move title: str, move description: str, tags: str, move priority: str, move due_date: str) -> bool {
+    match find_task_index(store, id) {
+        .Some(ix) => {
+            store.tasks[ix].title = title
+            store.tasks[ix].description = description
+            store.tasks[ix].tags = normalize_tags(tags)
+            store.tasks[ix].priority = priority
+            store.tasks[ix].due_date = due_date
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn delete_task(mut store: Store, id: i64) -> bool {
+    let out: Vec<Task> = Vec.new<Task>()
+    let removed = false
+    let i: u64 = 0
+    while i < store.tasks.len() {
+        let keep = !(store.tasks[i].id == id || store.tasks[i].parent_id == id)
+        if keep {
+            out.push(clone_task(store.tasks[i]))
+        } else {
+            removed = true
+        }
+        i += 1
+    }
+    store.tasks = out
+    removed
+}
+
+pub fn set_task_status(mut store: Store, id: i64, new_status: str) needs { std.sys.Clock } {
+    let ts = if new_status == "done" { now_iso() } else { "" }
+    let i: u64 = 0
+    while i < store.tasks.len() {
+        if store.tasks[i].id == id {
+            store.tasks[i].status = new_status.clone()
+            store.tasks[i].closed_at = ts.clone()
+        }
+        i += 1
+    }
+    if new_status == "done" {
+        let j: u64 = 0
+        while j < store.tasks.len() {
+            if store.tasks[j].parent_id == id && store.tasks[j].status == "open" {
+                store.tasks[j].status = "done"
+                store.tasks[j].closed_at = ts.clone()
+            }
+            j += 1
+        }
+    }
+}
+
+pub fn count_open_roots(store: Store) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < store.tasks.len() {
+        if store.tasks[i].parent_id == 0 && store.tasks[i].status == "open" { n += 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn count_done_tasks(store: Store) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < store.tasks.len() {
+        if store.tasks[i].status == "done" { n += 1 }
+        i += 1
+    }
+    n
+}

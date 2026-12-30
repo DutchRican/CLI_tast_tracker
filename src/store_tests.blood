@@ -1,0 +1,124 @@
+namespace app
+
+fn unwrap_store(move r: Result<Store, str>) -> Store {
+    match r {
+        .Ok(s) => s,
+        .Err(_) => { assert false; empty_store() },
+    }
+}
+
+fn unwrap_text(move r: Result<str, str>) -> str {
+    match r {
+        .Ok(s) => s,
+        .Err(_) => { assert false; "" },
+    }
+}
+
+test "sqlite save and load round trip" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        assert data_dir() == "/tt"
+        assert db_path() == "/tt/tasks.db"
+
+        let store = empty_store()
+        let root = create_task(mut store, "Root", "details", "work, #home", "high", "2026-06-15", 0)
+        let sub = create_task(mut store, "Sub", "", "", "med", "", root)
+        set_task_status(mut store, sub, "done")
+        save_store(store)
+
+        let loaded = unwrap_store(load_store())
+        assert loaded.next_id == 3
+        assert loaded.tasks.len() == 2
+        assert loaded.tasks[0].id == root
+        assert loaded.tasks[0].parent_id == 0
+        assert loaded.tasks[0].title == "Root"
+        assert loaded.tasks[0].description == "details"
+        assert loaded.tasks[0].tags == "work,home"
+        assert loaded.tasks[0].priority == "high"
+        assert loaded.tasks[0].due_date == "2026-06-15"
+        assert loaded.tasks[0].status == "open"
+        assert loaded.tasks[0].created_at.len() > 0
+        assert loaded.tasks[0].closed_at == ""
+        assert loaded.tasks[1].id == sub
+        assert loaded.tasks[1].parent_id == root
+        assert loaded.tasks[1].status == "done"
+        assert loaded.tasks[1].closed_at.len() > 0
+    }
+}
+
+test "legacy json store migrates to sqlite" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let legacy = empty_store()
+        legacy.tasks.push(Task {
+            id: 7,
+            parent_id: 0,
+            title: "Old task",
+            description: "from json",
+            tags: "legacy",
+            priority: "low",
+            due_date: "2026-01-02",
+            status: "open",
+            created_at: "2026-01-01T00:00:00Z",
+            closed_at: "",
+        })
+        legacy.next_id = 8
+        let text = std.json.encode<Store>(legacy)
+        ensure_dir()
+        std.sys.Fs.write("/tt/tasks.json", std.bytes.of_str(text))?
+
+        let loaded = unwrap_store(load_store())
+        assert loaded.tasks.len() == 1
+        assert loaded.tasks[0].id == 7
+        assert loaded.tasks[0].title == "Old task"
+        assert loaded.next_id == 8
+        assert std.sys.Fs.exists(db_path())?
+    }
+}
+
+test "empty data dir starts empty" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/fresh")
+        let store = unwrap_store(load_store())
+        assert store.tasks.len() == 0
+        assert store.next_id == 1
+        assert std.sys.Fs.exists("/fresh")?
+        assert std.sys.Fs.exists("/fresh/tasks.db")?
+    }
+}
+
+test "load_store surfaces db errors and fingerprint tracks writes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let empty = unwrap_store(load_store())
+        assert save_store(empty)
+        let fp1 = db_fingerprint()
+        assert fp1 > 0
+
+        let store = empty_store()
+        let _ = create_task(mut store, "One", "", "", "", "", 0)
+        assert save_store(store)
+        let fp2 = db_fingerprint()
+        assert fp2 != fp1
+
+        std.sys.Fs.write(db_path(), std.bytes.of_str("not a sqlite database"))?
+        match load_store() {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.len() > 0,
+        }
+    }
+}
+
+test "export review writes a markdown file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let id = create_task(mut store, "Finished feature", "", "work", "", "", 0)
+        set_task_status(mut store, id, "done")
+        let path = unwrap_text(export_review_file(store, 3))
+        assert path == "/tt/review-3-months.md"
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("Finished feature")
+        assert text.contains("# Completed work")
+    }
+}

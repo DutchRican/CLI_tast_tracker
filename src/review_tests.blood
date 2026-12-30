@@ -1,0 +1,178 @@
+namespace app
+
+fn review_test_state(move store: Store) -> AppState {
+    AppState {
+        store: store,
+        tab: Tab.Review,
+        mode: Mode.Normal,
+        selected: 0,
+        review_months: 3,
+        review_scroll: 0,
+        status_msg: "",
+        form: empty_form(),
+        confirm_id: -1,
+        confirm_title: "",
+        db_fp: 0,
+        store_readonly: false,
+        last_closed_id: -1,
+        search: "",
+        filter_tag: "",
+        filter_priority: "",
+        sort: SortKey.Id,
+        detail: true,
+    }
+}
+
+test "review lines empty window" {
+    provide { std.sys.Clock.Fixed } {
+        let lines = review_lines(empty_store(), 3)
+        assert lines.len() == 3
+        assert lines[0] == "# Completed work — last 3 months (as of 1970-01-01)"
+        assert lines[1] == ""
+        assert lines[2] == "_No completed tasks in this window._"
+    }
+}
+
+test "review lines group by month and list subtasks" {
+    provide { std.sys.Clock.Fixed } {
+        let store = empty_store()
+        let root = create_task(mut store, "Ship release", "line 1\nline 2", "work,ops", "high", "", 0)
+        let sub = create_task(mut store, "Write notes", "", "", "", "", root)
+        let orphan_parent = create_task(mut store, "Still open", "", "", "", "", 0)
+        let orphan = create_task(mut store, "Closed subtask", "", "", "", "", orphan_parent)
+        let old = create_task(mut store, "Too old", "", "", "", "", 0)
+
+        set_task_status(mut store, root, "done")
+        set_task_status(mut store, sub, "done")
+        set_task_status(mut store, orphan, "done")
+        set_task_status(mut store, old, "done")
+        match find_task_index(store, root) { .Some(i) => store.tasks[i].closed_at = "1969-12-20T12:00:00Z", .None => assert false }
+        match find_task_index(store, sub) { .Some(i) => store.tasks[i].closed_at = "1969-12-20T12:00:00Z", .None => assert false }
+        match find_task_index(store, orphan) { .Some(i) => store.tasks[i].closed_at = "1969-11-05T12:00:00Z", .None => assert false }
+        match find_task_index(store, old) { .Some(i) => store.tasks[i].closed_at = "1960-01-01T12:00:00Z", .None => assert false }
+
+        let lines = review_lines(store, 3)
+        let joined = std.text.join(lines, "\n")
+        assert joined.contains("## December 1969")
+        assert joined.contains("## November 1969")
+        assert !joined.contains("## January 1960")
+        assert joined.contains("- **Ship release** _[work,ops]_ — closed 1969-12-20")
+        assert joined.contains("  > line 1")
+        assert joined.contains("  > line 2")
+        assert joined.contains("  - Write notes")
+        assert joined.contains("- **Closed subtask** — closed 1969-11-05")
+        assert !joined.contains("**Too old**")
+        assert !joined.contains("**Still open**")
+    }
+}
+
+test "visible task ids across tabs" {
+    provide { std.sys.Clock.Fixed } {
+        let store = empty_store()
+        let open_root = create_task(mut store, "Open", "", "", "", "", 0)
+        let open_sub = create_task(mut store, "Open sub", "", "", "", "", open_root)
+        let done_root = create_task(mut store, "Done", "", "", "", "", 0)
+        let done_sub = create_task(mut store, "Done sub", "", "", "", "", done_root)
+        let mixed_root = create_task(mut store, "Mixed", "", "", "", "", 0)
+        let mixed_sub = create_task(mut store, "Mixed sub", "", "", "", "", mixed_root)
+        set_task_status(mut store, done_root, "done")
+        set_task_status(mut store, mixed_sub, "done")
+
+        let s = review_test_state(move store)
+        s.tab = Tab.Open
+        let open_ids = visible_task_ids(s)
+        assert open_ids.len() == 3
+        assert open_ids[0] == open_root
+        assert open_ids[1] == open_sub
+        assert open_ids[2] == mixed_root
+        assert !open_ids.contains(done_root)
+
+        s.tab = Tab.Closed
+        let closed_ids = visible_task_ids(s)
+        assert closed_ids.len() == 4
+        assert closed_ids.contains(done_root)
+        assert closed_ids.contains(done_sub)
+        assert closed_ids.contains(mixed_root)
+        assert closed_ids.contains(mixed_sub)
+        assert !closed_ids.contains(open_root)
+
+        s.tab = Tab.Review
+        assert visible_task_ids(s).len() == 0
+    }
+}
+
+test "review uses exact calendar cutoff and task month" {
+    provide { std.sys.Clock.Fixed } {
+        let store = empty_store()
+        let inside = create_task(mut store, "Just inside", "", "", "", "", 0)
+        let outside = create_task(mut store, "Just outside", "", "", "", "", 0)
+        let root = create_task(mut store, "December root", "", "", "", "", 0)
+        let sub = create_task(mut store, "November sub", "", "", "", "", root)
+        set_task_status(mut store, inside, "done")
+        set_task_status(mut store, outside, "done")
+        set_task_status(mut store, root, "done")
+        set_task_status(mut store, sub, "done")
+        match find_task_index(store, inside) { .Some(i) => store.tasks[i].closed_at = "1969-10-01T00:00:00Z", .None => assert false }
+        match find_task_index(store, outside) { .Some(i) => store.tasks[i].closed_at = "1969-09-30T00:00:00Z", .None => assert false }
+        match find_task_index(store, root) { .Some(i) => store.tasks[i].closed_at = "1969-12-20T00:00:00Z", .None => assert false }
+        match find_task_index(store, sub) { .Some(i) => store.tasks[i].closed_at = "1969-11-10T00:00:00Z", .None => assert false }
+
+        let joined = std.text.join(review_lines(store, 3), "\n")
+        assert joined.contains("**Just inside**")
+        assert !joined.contains("**Just outside**")
+        assert joined.contains("## November 1969")
+        assert joined.contains("**November sub**")
+        // the subtask is reported under November, not its root's December section
+        let dec_pos = try { joined.find("## December 1969")? } catch { _ => 999999 }
+        let nov_sub_pos = try { joined.find("**November sub**")? } catch { _ => 999999 }
+        assert nov_sub_pos > dec_pos
+    }
+}
+
+test "visible task ids sort and filter" {
+    provide { std.sys.Clock.Fixed } {
+        let store = empty_store()
+        let a = create_task(mut store, "Zebra", "alpha notes", "work", "low", "2026-03-01", 0)
+        let b = create_task(mut store, "Alpha", "", "home", "high", "2026-01-01", 0)
+        let c = create_task(mut store, "Middle", "", "work,urgent", "med", "", 0)
+        let s = review_test_state(move store)
+        s.tab = Tab.Open
+
+        s.sort = SortKey.Due
+        let by_due = visible_task_ids(s)
+        assert by_due.len() == 3
+        assert by_due[0] == b
+        assert by_due[1] == a
+        assert by_due[2] == c // no due date last
+
+        s.sort = SortKey.Priority
+        let by_pri = visible_task_ids(s)
+        assert by_pri[0] == b
+        assert by_pri[1] == c
+        assert by_pri[2] == a
+
+        s.sort = SortKey.Id
+        s.search = "alpha"
+        let by_search = visible_task_ids(s)
+        assert by_search.len() == 2 // "Alpha" and "Zebra" (alpha notes)
+        assert by_search.contains(a)
+        assert by_search.contains(b)
+
+        s.search = ""
+        s.filter_tag = "work"
+        let by_tag = visible_task_ids(s)
+        assert by_tag.len() == 2
+        assert by_tag.contains(a)
+        assert by_tag.contains(c)
+
+        s.filter_tag = ""
+        s.filter_priority = "high"
+        let by_pri_filter = visible_task_ids(s)
+        assert by_pri_filter.len() == 1
+        assert by_pri_filter[0] == b
+
+        let tags = available_tags(s.store)
+        assert tags.len() == 3
+        assert tags[0] == "home"
+    }
+}

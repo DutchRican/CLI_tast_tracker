@@ -1,0 +1,107 @@
+namespace app
+
+test "normalize_tags cleans input" {
+    assert normalize_tags(" work, review , #personal ,, ") == "work,review,personal"
+    assert normalize_tags("") == ""
+    assert normalize_tags("#a,#b") == "a,b"
+}
+
+test "date validation" {
+    assert is_valid_date("2026-06-15")
+    assert is_valid_date("2024-02-29")
+    assert is_valid_date("2026-12-31")
+    assert !is_valid_date("2026-02-29") // not a leap year
+    assert !is_valid_date("2026-04-31")
+    assert !is_valid_date("2026-13-01")
+    assert !is_valid_date("2026-00-10")
+    assert !is_valid_date("2026-6-15")
+    assert !is_valid_date("2026/06/15")
+    assert !is_valid_date("nope")
+    assert is_valid_date("")
+}
+
+test "priority validation" {
+    assert is_valid_priority("")
+    assert is_valid_priority("low")
+    assert is_valid_priority("med")
+    assert is_valid_priority("high")
+    assert !is_valid_priority("urgent")
+    assert !is_valid_priority("HIGH")
+}
+
+test "month helpers" {
+    assert month_key_from_iso("2026-06-15T10:00:00Z") == "2026-06"
+    assert month_key_from_iso("short") == "unknown"
+    assert month_name("2026-06") == "June 2026"
+    assert month_name("2026-12") == "December 2026"
+    assert month_name("bad") == "bad"
+    assert date_only("2026-06-15T10:00:00Z") == "2026-06-15"
+    assert date_only("2026-06-15") == "2026-06-15"
+    assert min_u64(3, 7) == 3
+    assert min_u64(7, 3) == 3
+}
+
+test "store operations" {
+    provide { std.sys.Clock.Fixed } {
+        let store = empty_store()
+        let id = create_task(mut store, "Ship it", "desc", "work,review", "high", "2026-06-15", 0)
+        assert id == 1
+        assert store.tasks.len() == 1
+        assert store.tasks[0].title == "Ship it"
+        assert store.tasks[0].tags == "work,review"
+        assert store.tasks[0].status == "open"
+        assert store.tasks[0].created_at.len() > 0
+        assert store.tasks[0].closed_at == ""
+
+        let sid = create_task(mut store, "Subtask", "", "", "med", "", id)
+        assert sid == 2
+        assert store.tasks[1].parent_id == id
+
+        let ok = update_task(mut store, id, "Ship it v2", "d2", "x", "low", "2026-07-01")
+        assert ok
+        assert store.tasks[0].title == "Ship it v2"
+        assert store.tasks[0].description == "d2"
+        assert store.tasks[0].tags == "x"
+        assert store.tasks[0].priority == "low"
+        assert store.tasks[0].due_date == "2026-07-01"
+        assert !update_task(mut store, 999, "nope", "", "", "", "")
+
+        set_task_status(mut store, id, "done")
+        assert store.tasks[0].status == "done"
+        assert store.tasks[0].closed_at.len() > 0
+        assert store.tasks[1].status == "done" // cascaded
+        assert store.tasks[1].closed_at.len() > 0
+
+        set_task_status(mut store, id, "open")
+        assert store.tasks[0].status == "open"
+        assert store.tasks[0].closed_at == ""
+        assert store.tasks[1].status == "done" // reopen does not cascade
+
+        let removed = delete_task(mut store, id)
+        assert removed
+        assert store.tasks.len() == 0 // subtask deleted too
+        assert !delete_task(mut store, id)
+    }
+}
+
+test "store lookup and counts" {
+    provide { std.sys.Clock.Fixed } {
+        let store = empty_store()
+        let a = create_task(mut store, "A", "", "", "", "", 0)
+        let b = create_task(mut store, "B", "", "", "", "", 0)
+        let sub = create_task(mut store, "sub", "", "", "", "", a)
+
+        assert task_exists(store, a)
+        assert !task_exists(store, 999)
+        assert match find_task_index(store, b) { .Some(i) => i == 1, .None => false }
+        assert match find_task_index(store, 999) { .Some(_) => false, .None => true }
+        assert match get_task_clone(store, sub) { .Some(t) => t.title == "sub" && t.parent_id == a, .None => false }
+        assert match get_task_clone(store, 999) { .Some(_) => false, .None => true }
+        assert count_open_roots(store) == 2
+        assert count_done_tasks(store) == 0
+
+        set_task_status(mut store, a, "done")
+        assert count_open_roots(store) == 1
+        assert count_done_tasks(store) == 2 // root and its subtask
+    }
+}

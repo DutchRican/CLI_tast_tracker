@@ -1,0 +1,50 @@
+namespace app
+
+test "fit pads and truncates by character width" {
+    assert fit("hi", 5) == "hi   "
+    assert fit("abcdef", 4) == "abc…"
+    assert fit("", 3) == "   "
+    assert std.text.char_count(fit("áéíóú", 4)) <= 4
+    assert fit_right("7", 4) == "   7"
+    assert fit_right("12345", 3) == "12…"
+}
+
+test "task rows are aligned and capped" {
+    provide { std.sys.Clock.Fixed } {
+        let store = empty_store()
+        let long = "A very long task title that should be truncated to the column width"
+        let id = create_task(mut store, long.clone(), "desc", "work,home,urgent,extra", "high", "1969-01-01", 0)
+        let sub = create_task(mut store, "Short", "", "", "", "", id)
+        let header = task_header_line()
+        let row1 = task_row(store, id, true, "1970-01-01")
+        let row2 = task_row(store, sub, false, "1970-01-01")
+        assert std.text.char_count(header) == std.text.char_count(row1.0)
+        assert std.text.char_count(row1.0) == std.text.char_count(row2.0)
+        assert row1.0.contains("!high")
+        assert row1.0.contains("1969-01-01!")
+        assert row1.0.contains("…")
+        assert !row1.0.contains(long)
+        assert row2.0.contains("└─")
+        assert row1.1 == false // not done
+        assert row1.2 == true  // overdue
+        assert row1.3 == false // not due today
+
+        let today_store = empty_store()
+        let tid = create_task(mut today_store, "Today", "", "", "med", "1970-01-01", 0)
+        let today_row = task_row(today_store, tid, false, "1970-01-01")
+        assert today_row.0.contains("1970-01-01*")
+        assert today_row.3 == true
+    }
+}
+
+test "detail view toggle" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let s = input_test_state(empty_store())
+        assert s.detail
+        assert is_redraw(handle_event(mut s, key(105), [])) // i
+        assert !s.detail
+        assert is_redraw(handle_msg(mut s, Msg.ToggleDetail))
+        assert s.detail
+    }
+}

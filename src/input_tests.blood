@@ -1,0 +1,383 @@
+namespace app
+
+fn input_test_state(move store: Store) -> AppState needs { std.sys.Env, std.sys.Fs } {
+    AppState {
+        store: store,
+        tab: Tab.Open,
+        mode: Mode.Normal,
+        selected: 0,
+        review_months: 3,
+        review_scroll: 0,
+        status_msg: "",
+        form: empty_form(),
+        confirm_id: -1,
+        confirm_title: "",
+        db_fp: db_fingerprint(),
+        store_readonly: false,
+        last_closed_id: -1,
+        search: "",
+        filter_tag: "",
+        filter_priority: "",
+        sort: SortKey.Id,
+        detail: true,
+    }
+}
+
+fn key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code: code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+fn key_mods(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code: code, mods: mods, kind: terminal.KEY_PRESS }
+}
+
+fn is_quit(act: tui.Action) -> bool {
+    match act { tui.Action.Quit => true, _ => false }
+}
+
+fn is_redraw(act: tui.Action) -> bool {
+    match act { tui.Action.Redraw => true, _ => false }
+}
+
+test "quit and tab navigation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let s = input_test_state(empty_store())
+        assert is_quit(handle_event(mut s, key(113), [])) // q
+
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_RIGHT), []))
+        assert match s.tab { Tab.Closed => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_RIGHT), []))
+        assert match s.tab { Tab.Review => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_RIGHT), []))
+        assert match s.tab { Tab.Open => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_LEFT), []))
+        assert match s.tab { Tab.Review => true, _ => false }
+
+        assert is_redraw(handle_event(mut s, key(111), [])) // o
+        assert match s.tab { Tab.Open => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(99), [])) // c
+        assert match s.tab { Tab.Closed => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(114), [])) // r
+        assert match s.tab { Tab.Review => true, _ => false }
+    }
+}
+
+test "review window keys and scrolling" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let s = input_test_state(empty_store())
+        s.tab = Tab.Review
+        assert s.review_months == 3
+        assert is_redraw(handle_event(mut s, key(93), [])) // ]
+        assert s.review_months == 6
+        assert is_redraw(handle_event(mut s, key(61), [])) // =
+        assert s.review_months == 12
+        assert is_redraw(handle_event(mut s, key(91), [])) // [
+        assert s.review_months == 6
+        assert is_redraw(handle_event(mut s, key(45), [])) // -
+        assert s.review_months == 3
+
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_DOWN), []))
+        assert s.review_scroll == 0 // empty report cannot scroll
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_UP), []))
+        assert s.review_scroll == 0
+
+        let msg_act = handle_msg(mut s, Msg.ReviewMonths { months: 12 })
+        assert is_redraw(msg_act)
+        assert s.review_months == 12
+    }
+}
+
+test "add form saves a new task" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let s = input_test_state(empty_store())
+        assert is_redraw(handle_event(mut s, key(97), [])) // a
+        assert match s.mode { Mode.Add => true, _ => false }
+        assert s.form.due_date == "1970-01-01"
+
+        assert is_redraw(handle_event(mut s, key(72), [])) // H
+        assert is_redraw(handle_event(mut s, key(105), [])) // i
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), []))
+        assert is_redraw(handle_event(mut s, key(100), [])) // d
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), []))
+        assert is_redraw(handle_event(mut s, key(119), [])) // w
+        assert is_redraw(handle_event(mut s, key_mods(115, terminal.MOD_CTRL), [])) // ctrl+s
+
+        assert match s.mode { Mode.Normal => true, _ => false }
+        assert s.store.tasks.len() == 1
+        assert s.store.tasks[0].title == "Hi"
+        assert s.store.tasks[0].description == "d"
+        assert s.store.tasks[0].tags == "w"
+        assert s.store.tasks[0].due_date == "1970-01-01"
+        assert s.status_msg == "Created #1"
+
+        let reloaded = unwrap_store(load_store())
+        assert reloaded.tasks.len() == 1
+        assert reloaded.tasks[0].title == "Hi"
+    }
+}
+
+test "shift tab moves back in form and esc cancels" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let s = input_test_state(empty_store())
+        assert is_redraw(handle_event(mut s, key(97), [])) // a
+        assert s.form.field == 0
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), []))
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), []))
+        assert s.form.field == 2
+        assert is_redraw(handle_event(mut s, key_mods(terminal.KEY_TAB, terminal.MOD_SHIFT), []))
+        assert s.form.field == 1
+        assert is_redraw(handle_event(mut s, key(88), [])) // X
+        assert s.form.description == "X"
+
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_ESCAPE), []))
+        assert match s.mode { Mode.Normal => true, _ => false }
+        assert s.store.tasks.len() == 0
+        assert s.status_msg == "Cancelled"
+    }
+}
+
+test "toggle done and delete confirmation cascade" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let root = create_task(mut store, "Root", "", "", "", "", 0)
+        let _ = create_task(mut store, "Sub", "", "", "", "", root)
+        let s = input_test_state(move store)
+
+        assert is_redraw(handle_event(mut s, key(100), [])) // d
+        assert s.store.tasks[0].status == "done"
+        assert s.store.tasks[1].status == "done"
+        // a fully done root disappears from the Open tab; reopen it from Closed
+        s.tab = Tab.Closed
+        assert is_redraw(handle_event(mut s, key(100), [])) // reopen
+        assert s.store.tasks[0].status == "open"
+        assert s.store.tasks[1].status == "done"
+
+        assert is_redraw(handle_event(mut s, key(120), [])) // x
+        assert match s.mode { Mode.ConfirmDelete => true, _ => false }
+        assert s.confirm_id == root
+        assert is_redraw(handle_event(mut s, key(110), [])) // n cancels
+        assert match s.mode { Mode.Normal => true, _ => false }
+        assert s.store.tasks.len() == 2
+
+        assert is_redraw(handle_event(mut s, key(120), [])) // x
+        assert is_redraw(handle_event(mut s, key(121), [])) // y confirms
+        assert match s.mode { Mode.Normal => true, _ => false }
+        assert s.store.tasks.len() == 0
+        assert unwrap_store(load_store()).tasks.len() == 0
+    }
+}
+
+test "selection and message handling" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let first = create_task(mut store, "First", "", "", "", "", 0)
+        let second = create_task(mut store, "Second", "", "", "", "", 0)
+        let s = input_test_state(move store)
+
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_DOWN), []))
+        assert s.selected == 1
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_DOWN), []))
+        assert s.selected == 1 // clamped
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_UP), []))
+        assert s.selected == 0
+
+        assert is_redraw(handle_msg(mut s, Msg.Select { id: second }))
+        assert s.selected == 1
+        assert match handle_msg(mut s, Msg.Select { id: 999 }) { tui.Action.None => true, _ => false }
+        assert s.selected == 1
+
+        assert is_redraw(handle_msg(mut s, Msg.DoAdd))
+        assert match s.mode { Mode.Add => true, _ => false }
+        assert is_redraw(handle_msg(mut s, Msg.DoQuit)) == false
+        assert is_quit(handle_msg(mut s, Msg.DoQuit))
+        assert first > 0
+    }
+}
+
+test "review scroll clamps and pages" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let i: u64 = 0
+        while i < 20 {
+            let id = create_task(mut store, "Task $i", "", "", "", "", 0)
+            set_task_status(mut store, id, "done")
+            match find_task_index(store, id) { .Some(ix) => store.tasks[ix].closed_at = "1969-12-01T00:00:00Z", .None => assert false }
+            i += 1
+        }
+        let s = input_test_state(move store)
+        s.tab = Tab.Review
+        let max_start = review_lines(s.store, 3).len() - REVIEW_WINDOW_H
+        assert max_start > 0
+
+        let j: u64 = 0
+        while j < 40 { assert is_redraw(handle_event(mut s, key(terminal.KEY_DOWN), [])); j += 1 }
+        assert s.review_scroll == max_start
+
+        j = 0
+        while j < 40 { assert is_redraw(handle_event(mut s, key(terminal.KEY_UP), [])); j += 1 }
+        assert s.review_scroll == 0
+
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_PAGE_DOWN), []))
+        assert s.review_scroll == 12
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_HOME), []))
+        assert s.review_scroll == 0
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_END), []))
+        assert s.review_scroll == max_start
+    }
+}
+
+test "help search and filter controls" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let _ = create_task(mut store, "Write docs", "", "work", "high", "", 0)
+        let s = input_test_state(move store)
+
+        assert is_redraw(handle_event(mut s, key(63), [])) // ?
+        assert match s.mode { Mode.Help => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_ESCAPE), []))
+        assert match s.mode { Mode.Normal => true, _ => false }
+
+        assert is_redraw(handle_event(mut s, key(47), [])) // /
+        assert match s.mode { Mode.Search => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(100), [])) // d
+        assert is_redraw(handle_event(mut s, key(111), [])) // o
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_ENTER), []))
+        assert s.search == "do"
+        assert visible_task_ids(s).len() == 1
+        assert is_redraw(handle_event(mut s, key(70), [])) // F
+        assert s.search == ""
+        assert visible_task_ids(s).len() == 1
+
+        assert is_redraw(handle_event(mut s, key(116), [])) // t
+        assert s.filter_tag == "work"
+        assert is_redraw(handle_event(mut s, key(116), [])) // t wraps off
+        assert s.filter_tag == ""
+        assert is_redraw(handle_event(mut s, key(112), [])) // p
+        assert s.filter_priority == "low"
+        assert visible_task_ids(s).len() == 0
+        assert is_redraw(handle_msg(mut s, Msg.ClearFilters))
+        assert s.filter_priority == ""
+
+        assert is_redraw(handle_event(mut s, key(118), [])) // v
+        assert match s.sort { SortKey.Due => true, _ => false }
+        assert is_redraw(handle_event(mut s, key(118), []))
+        assert match s.sort { SortKey.Priority => true, _ => false }
+    }
+}
+
+test "undo last close and review no-op feedback" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let root = create_task(mut store, "Root", "", "", "", "", 0)
+        let _ = create_task(mut store, "Sub", "", "", "", "", root)
+        let s = input_test_state(move store)
+
+        assert is_redraw(handle_event(mut s, key(100), [])) // d
+        assert s.last_closed_id == root
+        assert s.store.tasks[0].status == "done"
+        assert s.store.tasks[1].status == "done"
+
+        assert is_redraw(handle_event(mut s, key(117), [])) // u
+        assert s.last_closed_id == -1
+        assert s.store.tasks[0].status == "open"
+        assert s.store.tasks[1].status == "done"
+        assert s.status_msg == "Reopened #$root"
+
+        assert is_redraw(handle_event(mut s, key(117), [])) // nothing left to undo
+        assert s.status_msg == "Nothing to undo"
+
+        s.tab = Tab.Review
+        assert is_redraw(handle_event(mut s, key(97), [])) // a on Review
+        assert s.status_msg == "Not available on the Review tab"
+        assert is_redraw(handle_event(mut s, key(69), [])) // E export
+        assert s.status_msg.contains("Exported")
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_PAGE_DOWN), []))
+    }
+}
+
+test "form cursor editing multiline description and priority typing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let s = input_test_state(empty_store())
+        assert is_redraw(handle_event(mut s, key(97), [])) // a
+        assert is_redraw(handle_event(mut s, key(97), [])) // a
+        assert is_redraw(handle_event(mut s, key(98), [])) // b
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_LEFT), []))
+        assert is_redraw(handle_event(mut s, key(88), [])) // X inserted before b
+        assert s.form.title == "aXb"
+        assert s.form.cursor == 2
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_BACKSPACE), []))
+        assert s.form.title == "ab"
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), [])) // description
+        assert is_redraw(handle_event(mut s, key(108), [])) // l
+        assert is_redraw(handle_event(mut s, key(49), [])) // 1
+        assert is_redraw(handle_event(mut s, key_mods(terminal.KEY_ENTER, terminal.MOD_SHIFT), []))
+        assert is_redraw(handle_event(mut s, key(50), [])) // 2
+        assert s.form.description == "l1\n2"
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), [])) // tags
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), [])) // priority
+        assert is_redraw(handle_event(mut s, key(72), [])) // uppercase H
+        assert s.form.priority == "high"
+        assert is_redraw(handle_event(mut s, key_mods(115, terminal.MOD_CTRL), [])) // ctrl+s
+        assert match s.mode { Mode.Normal => true, _ => false }
+        assert s.store.tasks[0].title == "ab"
+        assert s.store.tasks[0].description == "l1\n2"
+        assert s.store.tasks[0].priority == "high"
+    }
+}
+
+test "external db edit blocks saving until refresh" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let _ = create_task(mut store, "Existing", "", "", "", "", 0)
+        assert save_store(store)
+        let s = input_test_state(empty_store())
+        s.db_fp = db_fingerprint() + 999 // simulate external write
+
+        assert is_redraw(handle_event(mut s, key(97), [])) // a
+        assert is_redraw(handle_event(mut s, key(65), [])) // A
+        assert is_redraw(handle_event(mut s, key_mods(115, terminal.MOD_CTRL), [])) // ctrl+s
+        assert s.status_msg.contains("DB changed on disk")
+        assert match s.mode { Mode.Add => true, _ => false }
+        assert unwrap_store(load_store()).tasks.len() == 1
+
+        assert is_redraw(handle_event(mut s, key(terminal.KEY_ESCAPE), [])) // cancel form
+        assert is_redraw(handle_event(mut s, key_mods(114, terminal.MOD_CTRL), [])) // ctrl+r
+        assert s.status_msg == "Refreshed"
+        assert s.store.tasks.len() == 1
+        assert is_redraw(handle_event(mut s, key(97), [])) // a
+        assert is_redraw(handle_event(mut s, key(65), [])) // A
+        assert is_redraw(handle_event(mut s, key_mods(115, terminal.MOD_CTRL), [])) // ctrl+s
+        assert s.status_msg == "Created #2"
+        assert unwrap_store(load_store()).tasks.len() == 2
+    }
+}
+
+test "clickable delete confirmation buttons" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
+        let store = empty_store()
+        let _ = create_task(mut store, "Doomed", "", "", "", "", 0)
+        let s = input_test_state(move store)
+        assert is_redraw(handle_event(mut s, key(120), [])) // x
+        assert match s.mode { Mode.ConfirmDelete => true, _ => false }
+        assert is_redraw(handle_msg(mut s, Msg.ConfirmNo))
+        assert match s.mode { Mode.Normal => true, _ => false }
+        assert s.store.tasks.len() == 1
+
+        assert is_redraw(handle_event(mut s, key(120), []))
+        assert is_redraw(handle_msg(mut s, Msg.ConfirmYes))
+        assert s.store.tasks.len() == 0
+        assert s.status_msg == "Deleted #1"
+    }
+}

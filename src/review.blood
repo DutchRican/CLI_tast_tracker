@@ -1,0 +1,161 @@
+namespace app
+
+// ===================== review report =====================
+
+pub fn review_lines(store: Store, months: i64) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = Vec.new<str>()
+    let today = today_iso()
+    out.push("# Completed work — last $months months (as of $today)")
+    out.push("")
+
+    // cutoff date
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.at_offset(ts, 0)
+    let cutoff_date = std.time.format_date(std.time.add_months(dt.date, 0 - months))
+
+    // collect completed tasks since cutoff
+    let done_ids: Vec<i64> = Vec.new<i64>()
+    let i: u64 = 0
+    while i < store.tasks.len() {
+        if store.tasks[i].status == "done" && store.tasks[i].closed_at.len() > 0 {
+            let closed_day = date_only(store.tasks[i].closed_at)
+            if closed_day >= cutoff_date {
+                done_ids.push(store.tasks[i].id)
+            }
+        }
+        i += 1
+    }
+
+    if done_ids.len() == 0 {
+        out.push("_No completed tasks in this window._")
+        return out
+    }
+
+    // group by month
+    let months_seen: Vec<str> = Vec.new<str>()
+    let m: u64 = 0
+    while m < done_ids.len() {
+        let tid = done_ids[m]
+        match find_task_index(store, tid) {
+            .Some(ix) => {
+                let mk = month_key_from_iso(store.tasks[ix].closed_at)
+                // add if not seen
+                let seen = false
+                let k: u64 = 0
+                while k < months_seen.len() {
+                    if months_seen[k] == mk { seen = true }
+                    k += 1
+                }
+                if !seen { months_seen.push(mk) }
+            },
+            .None => {}
+        }
+        m += 1
+    }
+
+    // sort months desc (simple bubble sort, small list)
+    let a: u64 = 0
+    while a < months_seen.len() {
+        let b: u64 = a + 1
+        while b < months_seen.len() {
+            if months_seen[b] > months_seen[a] {
+                let tmp = months_seen[a].clone()
+                months_seen[a] = months_seen[b].clone()
+                months_seen[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+
+    let mi: u64 = 0
+    while mi < months_seen.len() {
+        let mk = months_seen[mi].clone()
+        out.push("## ${month_name(mk)}")
+        out.push("")
+
+        // tasks in this month: roots first, then orphan subtasks
+        let ti: u64 = 0
+        while ti < done_ids.len() {
+            let tid = done_ids[ti]
+            match find_task_index(store, tid) {
+                .Some(ix) => {
+                    let task_mk = month_key_from_iso(store.tasks[ix].closed_at)
+                    if task_mk == mk && store.tasks[ix].parent_id == 0 {
+                        // render root
+                        let title = store.tasks[ix].title.clone()
+                        let tags = store.tasks[ix].tags.clone()
+                        let closed = date_only(store.tasks[ix].closed_at)
+                        let desc = store.tasks[ix].description.clone()
+                        let tags_part = if tags.len() > 0 { " _[$tags]_" } else { "" }
+                        out.push("- **$title**$tags_part — closed $closed")
+                        if desc.len() > 0 {
+                            let dlines = desc.split("\n")
+                            let di: u64 = 0
+                            while di < dlines.len() {
+                                let dl = dlines[di].clone()
+                                out.push("  > $dl")
+                                di += 1
+                            }
+                        }
+                        // subtasks of this root that are in done_ids
+                        let si: u64 = 0
+                        while si < done_ids.len() {
+                            let sid = done_ids[si]
+                            match find_task_index(store, sid) {
+                                .Some(six) => {
+                                    if store.tasks[six].parent_id == tid && month_key_from_iso(store.tasks[six].closed_at) == mk {
+                                        let st = store.tasks[six].title.clone()
+                                        out.push("  - $st")
+                                    }
+                                },
+                                .None => {}
+                            }
+                            si += 1
+                        }
+                    }
+                },
+                .None => {}
+            }
+            ti += 1
+        }
+
+        // orphan subtasks (parent not in done_ids)
+        let oi: u64 = 0
+        while oi < done_ids.len() {
+            let tid = done_ids[oi]
+            match find_task_index(store, tid) {
+                .Some(ix) => {
+                    let task_mk = month_key_from_iso(store.tasks[ix].closed_at)
+                    if task_mk == mk && store.tasks[ix].parent_id != 0 {
+                        let pid = store.tasks[ix].parent_id
+                        let parent_in = false
+                        let pi2: u64 = 0
+                        while pi2 < done_ids.len() {
+                            if done_ids[pi2] == pid {
+                                match find_task_index(store, done_ids[pi2]) {
+                                    .Some(pix) => {
+                                        if month_key_from_iso(store.tasks[pix].closed_at) == mk { parent_in = true }
+                                    },
+                                    .None => {}
+                                }
+                            }
+                            pi2 += 1
+                        }
+                        if !parent_in {
+                            let title = store.tasks[ix].title.clone()
+                            let closed = date_only(store.tasks[ix].closed_at)
+                            out.push("- **$title** — closed $closed")
+                        }
+                    }
+                },
+                .None => {}
+            }
+            oi += 1
+        }
+
+        out.push("")
+        mi += 1
+    }
+    out
+}

@@ -1,0 +1,792 @@
+namespace app
+
+// ===================== TUI state =====================
+
+@derive(Copy, std.Eq)
+pub enum Tab { Open, Closed, Review }
+
+@derive(Copy, std.Eq)
+pub enum Mode { Normal, Add, Edit, ConfirmDelete, Help, Search }
+
+@derive(Copy, std.Eq)
+pub enum SortKey { Id, Due, Priority }
+
+@derive(Copy)
+pub enum Msg {
+    Noop,
+    TabOpen,
+    TabClosed,
+    TabReview,
+    Select { id: i64 },
+    ReviewMonths { months: i64 },
+    DoAdd,
+    DoSubtask,
+    DoToggle,
+    DoEdit,
+    DoDelete,
+    DoRefresh,
+    DoQuit,
+    UndoClose,
+    CycleSort,
+    ClearFilters,
+    ConfirmYes,
+    ConfirmNo,
+    ExportReview,
+    ToggleHelp,
+    ToggleDetail,
+}
+
+pub struct FormState {
+    task_id: i64,      // -1 for new
+    parent_id: i64,    // 0 none
+    title: str,
+    description: str,
+    tags: str,
+    priority: str,
+    due_date: str,
+    field: u8, // 0 title,1 desc,2 tags,3 priority,4 due
+    cursor: u64, // byte offset in current field
+}
+
+fn empty_form() -> FormState {
+    FormState { task_id: -1, parent_id: 0, title: "", description: "", tags: "", priority: "", due_date: "", field: 0, cursor: 0 }
+}
+
+pub struct AppState {
+    store: Store,
+    tab: Tab,
+    mode: Mode,
+    selected: u64,
+    review_months: i64, // 3,6,12
+    review_scroll: u64,
+    status_msg: str,
+    form: FormState,
+    confirm_id: i64,
+    confirm_title: str,
+    db_fp: u64,
+    store_readonly: bool,
+    last_closed_id: i64,
+    search: str,
+    filter_tag: str,
+    filter_priority: str,
+    sort: SortKey,
+    detail: bool,
+}
+
+pub const REVIEW_WINDOW_H: u64 = 12
+pub const LIST_WINDOW_H: u64 = 10
+pub const COL_ID: u64 = 4
+pub const COL_TITLE: u64 = 36
+pub const COL_PRI: u64 = 7
+pub const COL_DUE: u64 = 12
+pub const COL_TAGS: u64 = 18
+
+fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
+    let loaded = load_store()
+    let store = match loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            return AppState {
+                store: empty_store(),
+                tab: Tab.Open,
+                mode: Mode.Normal,
+                selected: 0,
+                review_months: 3,
+                review_scroll: 0,
+                status_msg: "DB error: $e — press ctrl+r to retry",
+                form: empty_form(),
+                confirm_id: -1,
+                confirm_title: "",
+                db_fp: 0,
+                store_readonly: true,
+                last_closed_id: -1,
+                search: "",
+                filter_tag: "",
+                filter_priority: "",
+                sort: SortKey.Id,
+                detail: true,
+            }
+        },
+    }
+    AppState {
+        store: store,
+        tab: Tab.Open,
+        mode: Mode.Normal,
+        selected: 0,
+        review_months: 3,
+        review_scroll: 0,
+        status_msg: "a:add  s:subtask  d:done  e:edit  x:delete  u:undo  /:filter  ?:help  q:quit",
+        form: empty_form(),
+        confirm_id: -1,
+        confirm_title: "",
+        db_fp: db_fingerprint(),
+        store_readonly: false,
+        last_closed_id: -1,
+        search: "",
+        filter_tag: "",
+        filter_priority: "",
+        sort: SortKey.Id,
+        detail: true,
+    }
+}
+
+/// Refuse to overwrite the DB if it was loaded with an error or changed externally.
+fn check_db_fresh(mut s: AppState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if s.store_readonly {
+        s.status_msg = "Database unavailable — press ctrl+r to retry"
+        return false
+    }
+    let fp = db_fingerprint()
+    if fp != s.db_fp {
+        s.status_msg = "DB changed on disk — press ctrl+r to reload before saving"
+        return false
+    }
+    true
+}
+
+fn commit_store(mut s: AppState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !check_db_fresh(mut s) { return false }
+    if !save_store(s.store) {
+        s.status_msg = "Save failed — changes were not written"
+        return false
+    }
+    s.db_fp = db_fingerprint()
+    true
+}
+
+fn reload_store(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match load_store() {
+        .Ok(store) => {
+            s.store = store
+            s.db_fp = db_fingerprint()
+            s.store_readonly = false
+            s.status_msg = "Refreshed"
+        },
+        .Err(e) => {
+            s.store_readonly = true
+            s.status_msg = "Load failed: $e"
+        },
+    }
+    clamp_selection(mut s)
+    clamp_review_scroll(mut s)
+}
+
+fn clamp_review_scroll(mut s: AppState) needs { std.sys.Clock } {
+    let lines = review_lines(s.store, s.review_months)
+    let max_start = if lines.len() > REVIEW_WINDOW_H { lines.len() - REVIEW_WINDOW_H } else { 0 }
+    if s.review_scroll > max_start { s.review_scroll = max_start }
+}
+
+fn priority_rank(p: str) -> u64 {
+    if p == "high" { 0 } else if p == "med" { 1 } else if p == "low" { 2 } else { 3 }
+}
+
+fn cmp_str(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn compare_tasks(a: Task, b: Task, sort: SortKey) -> Ordering {
+    let order = match sort {
+        SortKey.Id => cmp_i64(a.id, b.id),
+        SortKey.Due => {
+            let da = if a.due_date.len() == 0 { "9999-99-99" } else { a.due_date.clone() }
+            let db = if b.due_date.len() == 0 { "9999-99-99" } else { b.due_date.clone() }
+            cmp_str(da, db)
+        },
+        SortKey.Priority => cmp_i64(priority_rank(a.priority).to_i64(), priority_rank(b.priority).to_i64()),
+    }
+    if order != .Equal { return order }
+    let due_order = cmp_str(
+        if a.due_date.len() == 0 { "9999-99-99" } else { a.due_date.clone() },
+        if b.due_date.len() == 0 { "9999-99-99" } else { b.due_date.clone() },
+    )
+    if due_order != .Equal { return due_order }
+    cmp_i64(a.id, b.id)
+}
+
+fn matches_filters(s: AppState, t: Task) -> bool {
+    if s.search.len() > 0 {
+        let q = std.text.lower(s.search.trim())
+        let hay = std.text.lower("${t.title} ${t.description} ${t.tags} #${t.id}")
+        if !hay.contains(q) { return false }
+    }
+    if s.filter_priority.len() > 0 && t.priority != s.filter_priority { return false }
+    if s.filter_tag.len() > 0 {
+        let want = std.text.lower(s.filter_tag)
+        let found = false
+        let parts = t.tags.split(",")
+        let i: u64 = 0
+        while i < parts.len() {
+            if std.text.lower(parts[i].trim()) == want { found = true }
+            i += 1
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn available_tags(store: Store) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < store.tasks.len() {
+        let parts = store.tasks[i].tags.split(",")
+        let j: u64 = 0
+        while j < parts.len() {
+            let tag = parts[j].trim()
+            if tag.len() > 0 {
+                let seen = false
+                let k: u64 = 0
+                while k < out.len() {
+                    if std.text.lower(out[k]) == std.text.lower(tag) { seen = true }
+                    k += 1
+                }
+                if !seen { out.push(tag.clone()) }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out.sort_by(|a, b| cmp_str(std.text.lower(a), std.text.lower(b)))
+    out
+}
+
+pub fn has_filters(s: AppState) -> bool {
+    s.search.len() > 0 || s.filter_tag.len() > 0 || s.filter_priority.len() > 0
+}
+
+pub fn filter_summary(s: AppState) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    if s.search.len() > 0 { parts.push("search:${s.search}") }
+    if s.filter_tag.len() > 0 { parts.push("tag:${s.filter_tag}") }
+    if s.filter_priority.len() > 0 { parts.push("pri:${s.filter_priority}") }
+    if !match s.sort { SortKey.Id => true, _ => false } {
+        let name = match s.sort { SortKey.Due => "due", SortKey.Priority => "priority", SortKey.Id => "id" }
+        parts.push("sort:$name")
+    }
+    std.text.join(parts, "  ")
+}
+
+pub fn sort_name(sort: SortKey) -> str {
+    match sort { SortKey.Id => "id", SortKey.Due => "due", SortKey.Priority => "priority" }
+}
+
+pub fn visible_task_ids(s: AppState) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    if match s.tab { Tab.Review => true, _ => false } { return out }
+
+    // collect and sort roots first
+    let roots: Vec<Task> = Vec.new<Task>()
+    let i: u64 = 0
+    while i < s.store.tasks.len() {
+        if s.store.tasks[i].parent_id == 0 { roots.push(clone_task(s.store.tasks[i])) }
+        i += 1
+    }
+    roots.sort_by(|a, b| compare_tasks(a, b, s.sort))
+
+    let filtering = has_filters(s)
+    let ri: u64 = 0
+    while ri < roots.len() {
+        let root = roots[ri]
+        let root_ok = matches_filters(s, root)
+        let subs: Vec<Task> = Vec.new<Task>()
+        let j: u64 = 0
+        while j < s.store.tasks.len() {
+            if s.store.tasks[j].parent_id == root.id { subs.push(clone_task(s.store.tasks[j])) }
+            j += 1
+        }
+        subs.sort_by(|a, b| compare_tasks(a, b, s.sort))
+        let any_sub_ok = false
+        let any_done_sub = false
+        let sj: u64 = 0
+        while sj < subs.len() {
+            if matches_filters(s, subs[sj]) { any_sub_ok = true }
+            if subs[sj].status == "done" { any_done_sub = true }
+            sj += 1
+        }
+        if filtering && !root_ok && !any_sub_ok { ri += 1; continue }
+
+        let root_include = match s.tab {
+            Tab.Open => root.status == "open",
+            Tab.Closed => root.status == "done" || any_done_sub,
+            Tab.Review => false,
+        }
+        if root_include {
+            out.push(root.id)
+        }
+        let si: u64 = 0
+        while si < subs.len() {
+            let sub = subs[si]
+            let tab_ok = match s.tab {
+                Tab.Open => sub.status == "open",
+                Tab.Closed => root.status == "done" || sub.status == "done",
+                Tab.Review => false,
+            }
+            let filter_ok = !filtering || root_ok || matches_filters(s, sub)
+            if tab_ok && filter_ok { out.push(sub.id) }
+            si += 1
+        }
+        ri += 1
+    }
+    out
+}
+
+pub fn selected_task_id(s: AppState) -> Option<i64> {
+    let ids = visible_task_ids(s)
+    if ids.len() == 0 { return .None }
+    let ix = if s.selected >= ids.len() { ids.len() - 1 } else { s.selected }
+    .Some(ids[ix])
+}
+
+fn restore_selection(mut s: AppState, preferred_id: Option<i64>, fallback_index: u64) {
+    let ids = visible_task_ids(s)
+    if ids.len() == 0 {
+        s.selected = 0
+        return
+    }
+    match preferred_id {
+        .Some(id) => {
+            let i: u64 = 0
+            while i < ids.len() {
+                if ids[i] == id { s.selected = i; return }
+                i += 1
+            }
+        },
+        .None => {}
+    }
+    s.selected = if fallback_index >= ids.len() { ids.len() - 1 } else { fallback_index }
+}
+
+fn clamp_selection(mut s: AppState) {
+    restore_selection(mut s, .None, s.selected)
+}
+
+/// Pad or truncate `s` to exactly `width` characters (ellipsis on overflow).
+fn fit(s: str, width: u64) -> str {
+    let count = std.text.char_count(s)
+    if count <= width {
+        let out = s.clone()
+        while std.text.char_count(out) < width { out.push(" ") }
+        out
+    } else if width == 0 {
+        ""
+    } else {
+        let cut = std.text.floor_char_boundary(s, width - 1)
+        let prefix = s[0..cut].clone()
+        "$prefix…"
+    }
+}
+
+fn fit_right(s: str, width: u64) -> str {
+    let count = std.text.char_count(s)
+    if count >= width { return fit(s, width) }
+    let pad = width - count
+    let out = ""
+    let i: u64 = 0
+    while i < pad { out.push(" "); i += 1 }
+    "$out$s"
+}
+
+fn task_header_line() -> str {
+    let blank = fit("", 2)
+    let sta = fit("STA", 3)
+    let id = fit_right("ID", COL_ID)
+    let title = fit("TITLE", COL_TITLE)
+    let pri = fit("PRI", COL_PRI)
+    let due = fit("DUE", COL_DUE)
+    let tags = fit("TAGS", COL_TAGS)
+    "$blank $sta $id  $title $pri $due $tags"
+}
+
+/// Returns (tabular row, is_done, is_overdue, is_today).
+fn task_row(store: Store, id: i64, selected: bool, today: str) -> (str, bool, bool, bool) {
+    match find_task_index(store, id) {
+        .None => return (fit("(missing)", 80), false, false, false),
+        .Some(ix) => {
+            let t = store.tasks[ix]
+            let marker = if selected { "> " } else { "  " }
+            let st = if t.status == "done" { "[x]" } else { "[ ]" }
+            let title_raw = if t.parent_id != 0 { "└─ ${t.title}" } else { t.title.clone() }
+            let pri = if t.priority.len() > 0 { "!${t.priority}" } else { "-" }
+            let is_done = t.status == "done"
+            let is_overdue = false
+            let is_today = false
+            let due_raw = t.due_date.clone()
+            let due_display = if due_raw.len() == 10 && !is_done {
+                if due_raw < today { is_overdue = true; "$due_raw!" }
+                else if due_raw == today { is_today = true; "$due_raw*" }
+                else { due_raw.clone() }
+            } else if due_raw.len() > 0 {
+                due_raw.clone()
+            } else {
+                "-"
+            }
+            let tags = if t.tags.len() > 0 { "#${t.tags.replace(",", " #")}" } else { "-" }
+            let line = "$marker ${fit(st, 3)} ${fit_right("$id", COL_ID)}  ${fit(title_raw, COL_TITLE)} ${fit(pri, COL_PRI)} ${fit(due_display, COL_DUE)} ${fit(tags, COL_TAGS)}"
+            (line, is_done, is_overdue, is_today)
+        },
+    }
+}
+
+fn draw(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
+    let count_open = count_open_roots(s.store)
+    let count_done = count_done_tasks(s.store)
+    v.col(tui.Box { padding: .all(1), gap: 1, width: .Fill, height: .Fill }) { mut v =>
+        // Header
+        v.row(tui.Box { gap: 2, width: .Fill }) { mut v =>
+            v.text("tt — task tracker", .{ bold: true })
+            v.text("open:$count_open done:$count_done", .{ dim: true })
+            if has_filters(s) || !match s.sort { SortKey.Id => true, _ => false } {
+                v.text(filter_summary(s), .{ dim: true })
+                v.button("clear-filters", "Clear (F)", Msg.ClearFilters, .{ emphasis: .Secondary })
+            }
+        }
+
+        // Tabs
+        v.row(tui.Box { gap: 1 }) { mut v =>
+            let open_active = match s.tab { Tab.Open => true, _ => false }
+            let closed_active = match s.tab { Tab.Closed => true, _ => false }
+            let review_active = match s.tab { Tab.Review => true, _ => false }
+            let open_label = if open_active { "[ Open ($count_open) ]" } else { "  Open ($count_open)  " }
+            let closed_label = if closed_active { "[ Closed ($count_done) ]" } else { "  Closed ($count_done)  " }
+            v.button("tab-open", open_label, Msg.TabOpen, .{ emphasis: if open_active { .Primary } else { .Secondary } })
+            v.button("tab-closed", closed_label, Msg.TabClosed, .{ emphasis: if closed_active { .Primary } else { .Secondary } })
+            v.button("tab-review", if review_active { "[ Review ]" } else { "  Review  " }, Msg.TabReview, .{ emphasis: if review_active { .Primary } else { .Secondary } })
+            v.text("  (click tabs or use ←/→, o/c/r)", .{ dim: true })
+        }
+
+        // Main content
+        v.col(tui.Box { border: .Rounded, padding: .all(1), width: .Fill, height: .Hug, gap: 0 }) { mut v =>
+            match s.tab {
+                Tab.Review => { draw_review(s, mut v) },
+                _ => { draw_task_list(s, mut v) },
+            }
+        }
+        // Status / help
+        v.text_untrusted(s.status_msg, .{ dim: true })
+        v.row(tui.Box { gap: 1 }) { mut v =>
+            if match s.tab { Tab.Review => true, _ => false } {
+                v.button("rev-export", "Export .md (E)", Msg.ExportReview, .{ emphasis: .Secondary })
+            } else {
+                v.button("cmd-add", "Add (a)", Msg.DoAdd, .{ emphasis: .Secondary })
+                v.button("cmd-sub", "Subtask (s)", Msg.DoSubtask, .{ emphasis: .Secondary })
+                v.button("cmd-done", "Done/Reopen (d)", Msg.DoToggle, .{ emphasis: .Secondary })
+                v.button("cmd-edit", "Edit (e)", Msg.DoEdit, .{ emphasis: .Secondary })
+                v.button("cmd-del", "Delete (x)", Msg.DoDelete, .{ emphasis: .Secondary })
+            }
+            v.button("cmd-undo", "Undo close (u)", Msg.UndoClose, .{ emphasis: .Secondary })
+            v.button("cmd-detail", if s.detail { "Details (i): on" } else { "Details (i): off" }, Msg.ToggleDetail, .{ emphasis: .Secondary })
+            v.button("cmd-sort", "Sort: ${sort_name(s.sort)}", Msg.CycleSort, .{ emphasis: .Secondary })
+            v.button("cmd-refresh", "Refresh", Msg.DoRefresh, .{ emphasis: .Secondary })
+            v.button("cmd-help", "Help (?)", Msg.ToggleHelp, .{ emphasis: .Secondary })
+            v.button("cmd-quit", "Quit (q)", Msg.DoQuit, .{ emphasis: .Secondary })
+        }
+        v.text("↑/↓ move  PgUp/PgDn page  i details  / filter  ? help   |   ! overdue (red)  * due today (amber)", .{ dim: true })
+    }
+
+    // Modal overlays
+    match s.mode {
+        Mode.Add => { draw_form(s, mut v, "Add task") }
+        Mode.Edit => { draw_form(s, mut v, "Edit task #${s.form.task_id}") }
+        Mode.ConfirmDelete => { draw_confirm(s, mut v) }
+        Mode.Help => { draw_help(mut v) }
+        Mode.Search => { draw_search(s, mut v) }
+        Mode.Normal => {}
+    }
+}
+
+fn draw_task_list(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
+    let th = v.theme()
+    let danger = th.ink(ui.tokens.Ink.Danger).foreground
+    let warn_ink = th.ink(ui.tokens.Ink.Warn).foreground
+    let accent = th.ink(ui.tokens.Ink.Accent).foreground
+    let ids = visible_task_ids(s)
+    let min_h: u64 = 8
+    if ids.len() == 0 {
+        let msg = if has_filters(s) {
+            "No tasks match the current filter. Press F to clear."
+        } else {
+            match s.tab { Tab.Open => "No open tasks. Press 'a' to add one.", Tab.Closed => "No closed tasks yet.", Tab.Review => "" }
+        }
+        v.text(msg, .{ dim: true })
+        let pad: u64 = 1
+        while pad < min_h {
+            v.text(" ", .{})
+            pad += 1
+        }
+        return
+    }
+
+    let sel = if s.selected >= ids.len() { ids.len() - 1 } else { s.selected }
+    let window_h: u64 = LIST_WINDOW_H
+    let start: u64 = 0
+    if sel >= window_h {
+        start = sel - window_h + 1
+    }
+    let max_start = if ids.len() > window_h { ids.len() - window_h } else { 0 }
+    if start > max_start { start = max_start }
+    let end = min_u64(ids.len(), start + window_h)
+
+    let pos = sel + 1
+    let total = ids.len()
+    let showing_end = end
+    let showing_start = start + 1
+    v.text("Tasks $showing_start-$showing_end of $total  (selected $pos/$total)  ↑/↓ or PgUp/PgDn to move", .{ dim: true })
+    v.text(task_header_line(), .{ dim: true })
+
+    let today = today_iso()
+    let i: u64 = start
+    while i < end {
+        let id = ids[i]
+        let is_sel = i == sel
+        let row = task_row(s.store, id, is_sel, today)
+        let line = row.0
+        let is_done = row.1
+        let is_overdue = row.2
+        let is_today = row.3
+        let key = "task-${id}"
+        if is_sel {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Primary, bold: true, foreground: if is_overdue { danger } else if is_today { warn_ink } else { accent } })
+        } else if is_done {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, dim: true })
+        } else if is_overdue {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, bold: true, foreground: danger })
+        } else if is_today {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary, bold: true, foreground: warn_ink })
+        } else {
+            v.button(key, line, Msg.Select { id: id }, .{ emphasis: .Secondary })
+        }
+        i += 1
+    }
+
+    let shown = end - start
+    let pad: u64 = shown
+    while pad < min_h {
+        v.text(" ", .{})
+        pad += 1
+    }
+    if s.detail {
+        draw_task_detail(s, mut v)
+    }
+}
+
+fn draw_task_detail(s: AppState, mut v: tui.View<Msg>) {
+    match selected_task_id(s) {
+        .None => {},
+        .Some(id) => {
+            match find_task_index(s.store, id) {
+                .None => {},
+                .Some(ix) => {
+                    let t = s.store.tasks[ix]
+                    v.text("──────────────────────────── Selected details ────────────────────────────", .{ dim: true })
+                    v.text_untrusted(fit("  #${t.id}  ${t.title}", 92), .{ bold: true })
+                    let desc_lines = t.description.split("\n")
+                    let di: u64 = 0
+                    while di < desc_lines.len() && di < 3 {
+                        v.text_untrusted(fit("    ${desc_lines[di]}", 92), .{})
+                        di += 1
+                    }
+                    if desc_lines.len() > 3 {
+                        v.text("    … (press e to edit full description)", .{ dim: true })
+                    }
+                    let pri = if t.priority.len() > 0 { t.priority.clone() } else { "-" }
+                    let due = if t.due_date.len() > 0 { t.due_date.clone() } else { "-" }
+                    let tags = if t.tags.len() > 0 { t.tags.clone() } else { "-" }
+                    let created = date_only(t.created_at)
+                    let closed = if t.closed_at.len() > 0 { date_only(t.closed_at) } else { "-" }
+                    v.text(fit("    Tags: $tags   Priority: $pri   Due: $due   Created: $created   Closed: $closed", 92), .{ dim: true })
+                    if t.parent_id != 0 {
+                        v.text("    Subtask of #${t.parent_id}  (press e to edit)", .{ dim: true })
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn draw_review(s: AppState, mut v: tui.View<Msg>) needs { std.sys.Clock } {
+    let months = s.review_months
+    v.row(tui.Box { gap: 2 }) { mut v =>
+        v.text("Review window:", .{ dim: true })
+        let m3 = if months == 3 { "[ 3 months ]" } else { "  3 months  " }
+        let m6 = if months == 6 { "[ 6 months ]" } else { "  6 months  " }
+        let m12 = if months == 12 { "[ 12 months ]" } else { "  12 months  " }
+        v.button("rev-3", m3, Msg.ReviewMonths { months: 3 }, .{ emphasis: if months == 3 { .Primary } else { .Secondary } })
+        v.button("rev-6", m6, Msg.ReviewMonths { months: 6 }, .{ emphasis: if months == 6 { .Primary } else { .Secondary } })
+        v.button("rev-12", m12, Msg.ReviewMonths { months: 12 }, .{ emphasis: if months == 12 { .Primary } else { .Secondary } })
+        v.text("  (click or use [ / ])", .{ dim: true })
+    }
+
+    let lines = review_lines(s.store, months)
+    let min_h: u64 = 8
+    let window_h: u64 = REVIEW_WINDOW_H
+    let total = lines.len()
+    let max_start = if total > window_h { total - window_h } else { 0 }
+    let start = if s.review_scroll > max_start { max_start } else { s.review_scroll }
+    let end = min_u64(total, start + window_h)
+
+    if total == 0 {
+        v.text("_No content._", .{ dim: true })
+    } else {
+        let showing_start = start + 1
+        v.text("Lines $showing_start-$end of $total", .{ dim: true })
+        let i: u64 = start
+        while i < end {
+            v.text_untrusted(lines[i].clone(), .{})
+            i += 1
+        }
+    }
+
+    let shown = if end > start { end - start } else { 0 }
+    let pad: u64 = shown
+    while pad < min_h {
+        v.text(" ", .{})
+        pad += 1
+    }
+}
+
+fn field_text(s: AppState, field: u8) -> str {
+    match field {
+        0 => s.form.title.clone(),
+        1 => s.form.description.clone(),
+        2 => s.form.tags.clone(),
+        3 => s.form.priority.clone(),
+        4 => s.form.due_date.clone(),
+        _ => "",
+    }
+}
+
+fn field_with_cursor(value: str, cursor: u64) -> str {
+    let c = min_u64(cursor, value.len())
+    let before = value[0..c].clone()
+    let after = value[c..].clone()
+    "$before|$after"
+}
+
+fn form_display_lines(s: AppState, field: u8, fallback: str) -> Vec<str> {
+    let raw = field_text(s, field)
+    let value = if raw.len() == 0 { fallback } else if s.form.field == field { field_with_cursor(raw, s.form.cursor) } else { raw }
+    let out: Vec<str> = Vec.new<str>()
+    let parts = value.split("\n")
+    let i: u64 = 0
+    while i < parts.len() {
+        out.push(parts[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn draw_form_field(mut v: tui.View<Msg>, s: AppState, index: u8, label: str, fallback: str) {
+    let f = s.form.field
+    v.text(if f == index { "> $label" } else { "  $label" }, .{ dim: f != index })
+    let lines = form_display_lines(s, index, fallback)
+    let i: u64 = 0
+    while i < lines.len() {
+        v.text_untrusted(lines[i].clone(), .{ bold: f == index, reverse: f == index })
+        i += 1
+    }
+}
+
+fn draw_form(s: AppState, mut v: tui.View<Msg>, heading: str) {
+    v.overlay("form", tui.Overlay {
+        anchor: .Center,
+        width: .Fixed { cells: 72 },
+        height: .Hug,
+        border: .Rounded,
+        padding: .all(1),
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        v.col(tui.Box { gap: 1, width: .Fill }) { mut v =>
+            v.text(heading, .{ bold: true })
+            draw_form_field(mut v, s, 0, "Title:", "(empty)")
+            draw_form_field(mut v, s, 1, "Description (Shift+Enter = newline):", "(empty)")
+            draw_form_field(mut v, s, 2, "Tags (comma-separated):", "(empty)")
+
+            let f = s.form.field
+            v.text(if f == 3 { "> Priority (←/→ or space to select):" } else { "  Priority (←/→ or space to select):" }, .{ dim: f != 3 })
+            let pnone = if s.form.priority == "" { "[ none ]" } else { "  none  " }
+            let plow = if s.form.priority == "low" { "[ low ]" } else { "  low  " }
+            let pmed = if s.form.priority == "med" { "[ med ]" } else { "  med  " }
+            let phigh = if s.form.priority == "high" { "[ high ]" } else { "  high  " }
+            v.text_untrusted("$pnone $plow $pmed $phigh", .{ bold: f == 3 })
+
+            draw_form_field(mut v, s, 4, "Due date (YYYY-MM-DD, prefilled with today):", "(none)")
+            v.text("Tab/↓ next  Shift+Tab/↑ prev  ←/→ cursor  Ctrl+U clear  Ctrl+S save  Esc cancel", .{ dim: true })
+        }
+    }
+}
+
+fn draw_confirm(s: AppState, mut v: tui.View<Msg>) {
+    v.overlay("confirm", tui.Overlay {
+        anchor: .Center,
+        width: .Fixed { cells: 60 },
+        height: .Hug,
+        border: .Rounded,
+        padding: .all(1),
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        v.col(tui.Box { gap: 1, width: .Fill }) { mut v =>
+            v.text("Confirm delete", .{ bold: true })
+            v.text_untrusted("Delete #${s.confirm_id} '${s.confirm_title}' (and any subtasks)?", .{})
+            v.row(tui.Box { gap: 2 }) { mut v =>
+                v.button("confirm-yes", "Yes (y)", Msg.ConfirmYes, .{ emphasis: .Primary })
+                v.button("confirm-no", "No (n)", Msg.ConfirmNo, .{ emphasis: .Secondary })
+            }
+            v.text("y/Enter = delete, n/Esc = cancel", .{ dim: true })
+        }
+    }
+}
+
+fn draw_help(mut v: tui.View<Msg>) {
+    v.overlay("help", tui.Overlay {
+        anchor: .Center,
+        width: .Fixed { cells: 76 },
+        height: .Hug,
+        border: .Rounded,
+        padding: .all(1),
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        v.col(tui.Box { gap: 0, width: .Fill }) { mut v =>
+            v.text("Keyboard shortcuts", .{ bold: true })
+            v.text("  a / s / d / e / x   add / subtask / done / edit / delete", .{})
+            v.text("  u                   undo last close", .{})
+            v.text("  ↑ / ↓               move selection (scroll Review)", .{})
+            v.text("  PgUp / PgDn         page selection (page Review)", .{})
+            v.text("  Home / End          first / last item", .{})
+            v.text("  ← / →   o / c / r   cycle / jump tabs", .{})
+            v.text("  [ / -   ] / =       narrow / widen Review window", .{})
+            v.text("  E                   export Review window to .md", .{})
+            v.text("  /                   filter tasks (title, desc, tags, #id)", .{})
+            v.text("  t / p   F           cycle tag / priority filter, clear filters", .{})
+            v.text("  v / i               cycle sort (id/due/priority) / toggle details", .{})
+            v.text("  ctrl+r  q / ctrl+c  refresh / quit", .{})
+            v.text("Form: Tab/↓ next, Shift+Tab/↑ prev, ←/→ cursor, Ctrl+U clear,", .{ dim: true })
+            v.text("      Shift+Enter newline in description, Ctrl+S save, Esc cancel", .{ dim: true })
+            v.text("Press ? or Esc to close", .{ dim: true })
+        }
+    }
+}
+
+fn draw_search(s: AppState, mut v: tui.View<Msg>) {
+    v.overlay("search", tui.Overlay {
+        anchor: .Center,
+        width: .Fixed { cells: 64 },
+        height: .Hug,
+        border: .Rounded,
+        padding: .all(1),
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        v.col(tui.Box { gap: 1, width: .Fill }) { mut v =>
+            v.text("Filter tasks (title, description, tags, #id)", .{ bold: true })
+            v.text_untrusted("> ${field_with_cursor(s.search, s.search.len())}", .{})
+            v.text("Enter/Esc = apply  Ctrl+U = clear  Backspace = delete", .{ dim: true })
+        }
+    }
+}

@@ -1,0 +1,207 @@
+namespace app
+
+// ===================== paths / persistence =====================
+
+pub fn default_dir() -> str needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => ".",
+    }
+    std.path.join(home, ".task_tracker")
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TASK_TRACKER_DIR") {
+        .Some(v) => { if v.len() > 0 { v } else { default_dir() } },
+        .None => default_dir(),
+    }
+}
+
+pub fn db_path() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "tasks.db")
+}
+
+fn json_path() -> str needs { std.sys.Env } {
+    std.path.join(data_dir(), "tasks.json")
+}
+
+fn load_legacy_json_store() -> Option<Store> needs { std.sys.Env, std.sys.Fs } {
+    let path = json_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    try { .Some(std.json.decode<Store>(text)?) } catch { _ => .None }
+}
+
+pub fn ensure_dir() needs { std.sys.Fs, std.sys.Env } {
+    let dir = data_dir()
+    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// A content fingerprint of the DB file so we can detect external edits before overwriting.
+/// Virtual filesystems (used by tests) don't advance mtime, so hash the bytes too.
+pub fn db_fingerprint() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let path = db_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => return 0 }
+    if !exists { return 0 }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return 0 }
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = std.u64.wrapping_mul(h ^ bytes[i].to_u64(), 1099511628211)
+        i += 1
+    }
+    h ^ bytes.len()
+}
+
+fn val_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v { bsqlite.OwnedVal.Int(n) => n, _ => 0 }
+}
+
+fn val_opt_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v { bsqlite.OwnedVal.Int(n) => n, bsqlite.OwnedVal.Null => 0, _ => 0 }
+}
+
+fn val_text(v: bsqlite.OwnedVal) -> str {
+    match v {
+        bsqlite.OwnedVal.Text(bytes) => try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" },
+        bsqlite.OwnedVal.Null => "",
+        bsqlite.OwnedVal.Int(n) => "$n",
+        bsqlite.OwnedVal.Real(_) => "",
+        bsqlite.OwnedVal.Blob(_) => "",
+    }
+}
+
+fn text_val(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+fn opt_text_val(s: str) -> bsqlite.OwnedVal {
+    if s.len() == 0 { bsqlite.OwnedVal.Null } else { text_val(s) }
+}
+
+fn opt_int_val(id: i64) -> bsqlite.OwnedVal {
+    if id == 0 { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.Int(id) }
+}
+
+fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec("CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT, tags TEXT, priority TEXT CHECK(priority IN ('low','med','high')), due_date TEXT, status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','done')), created_at TEXT NOT NULL, closed_at TEXT)")?
+    db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)")?
+    db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")?
+    db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_closed ON tasks(closed_at)")?
+    ()
+}
+
+pub fn load_store() -> Result<Store, str> needs { std.sys.Env, std.sys.Fs } {
+    ensure_dir()
+    let path = db_path()
+    let db_exists = try { std.sys.Fs.exists(path)? } catch { _ => return .Err("cannot check tasks.db") }
+    if !db_exists {
+        match load_legacy_json_store() {
+            .Some(s) => {
+                if !save_store(s) {
+                    return .Err("cannot migrate tasks.json to tasks.db")
+                }
+            },
+            .None => {}
+        }
+    }
+    read_db_store()
+}
+
+fn read_db_store() -> Result<Store, str> needs { std.sys.Env, std.sys.Fs } {
+    let path = db_path()
+    let db_res = try { bsqlite.Database.open_rw(path)? } catch { _ => return .Err("cannot open tasks.db") }
+    let db = db_res
+    let _ = try { ensure_schema(mut db)? } catch { _ => { db.close(); return .Err("cannot initialize tasks.db schema") } }
+
+    let rows_res = try { db.query("SELECT id, parent_id, title, description, tags, priority, due_date, status, created_at, closed_at FROM tasks ORDER BY id")? } catch { _ => { db.close(); return .Err("cannot read tasks.db") } }
+    let rows = rows_res
+    let store = empty_store()
+    let next_id: i64 = 1
+    let i: u64 = 0
+    while i < rows.len() {
+        let id = match rows.cell(i, 0) { .Some(v) => val_i64(v), .None => 0 }
+        let parent_id = match rows.cell(i, 1) { .Some(v) => val_opt_i64(v), .None => 0 }
+        let title = match rows.cell(i, 2) { .Some(v) => val_text(v), .None => "" }
+        let description = match rows.cell(i, 3) { .Some(v) => val_text(v), .None => "" }
+        let tags = match rows.cell(i, 4) { .Some(v) => val_text(v), .None => "" }
+        let priority = match rows.cell(i, 5) { .Some(v) => val_text(v), .None => "" }
+        let due_date = match rows.cell(i, 6) { .Some(v) => val_text(v), .None => "" }
+        let status = match rows.cell(i, 7) { .Some(v) => val_text(v), .None => "open" }
+        let created_at = match rows.cell(i, 8) { .Some(v) => val_text(v), .None => "" }
+        let closed_at = match rows.cell(i, 9) { .Some(v) => val_text(v), .None => "" }
+        store.tasks.push(Task {
+            id: id,
+            parent_id: parent_id,
+            title: title,
+            description: description,
+            tags: tags,
+            priority: priority,
+            due_date: due_date,
+            status: status,
+            created_at: created_at,
+            closed_at: closed_at,
+        })
+        if id >= next_id { next_id = id + 1 }
+        i += 1
+    }
+    store.next_id = next_id
+    db.close()
+    .Ok(store)
+}
+
+pub fn save_store(store: Store) -> bool needs { std.sys.Env, std.sys.Fs } {
+    ensure_dir()
+    let path = db_path()
+    let db_res = try { bsqlite.Database.open_rw(path)? } catch { _ => return false }
+    let db = db_res
+    let ok = try {
+        ensure_schema(mut db)?
+        db.exec("BEGIN IMMEDIATE")?
+        db.exec("DELETE FROM tasks")?
+        let i: u64 = 0
+        while i < store.tasks.len() {
+            let t = store.tasks[i]
+            let params: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+            params.push(bsqlite.OwnedVal.Int(t.id))
+            params.push(opt_int_val(t.parent_id))
+            params.push(text_val(t.title))
+            params.push(opt_text_val(t.description))
+            params.push(opt_text_val(t.tags))
+            params.push(opt_text_val(t.priority))
+            params.push(opt_text_val(t.due_date))
+            params.push(text_val(t.status))
+            params.push(text_val(t.created_at))
+            params.push(opt_text_val(t.closed_at))
+            let _ = db.exec_params("INSERT INTO tasks (id, parent_id, title, description, tags, priority, due_date, status, created_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+            i += 1
+        }
+        db.exec("COMMIT")?
+        true
+    } catch {
+        _ => {
+            let _rb = try { db.exec("ROLLBACK")?; true } catch { _ => false }
+            false
+        }
+    }
+    db.close()
+    ok
+}
+
+pub fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))?; true } catch { _ => false }
+}
+
+pub fn export_review_file(store: Store, months: i64) -> Result<str, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    ensure_dir()
+    let name = "review-$months-months.md"
+    let path = std.path.join(data_dir(), name)
+    let body = std.text.join(review_lines(store, months), "\n")
+    let text = "$body\n"
+    if !write_text_file(path, text) { return .Err("cannot write $name") }
+    .Ok(path)
+}

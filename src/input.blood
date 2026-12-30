@@ -1,0 +1,773 @@
+namespace app
+
+// ===================== event handling =====================
+
+fn is_printable(code: u32) -> bool {
+    code >= 32 && code <= 126
+}
+
+fn char_from_code(code: u32) -> str {
+    if code >= 32 && code <= 126 {
+        let b = code.to_u8()
+        try { std.text.from_utf8_slice([b])? } catch { std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
+}
+
+fn insert_at(move s: str, at: u64, piece: str) -> str {
+    let c = min_u64(at, s.len())
+    let before = s[0..c].clone()
+    let after = s[c..].clone()
+    "$before$piece$after"
+}
+
+fn remove_at(move s: str, at: u64) -> str {
+    if at >= s.len() { return s }
+    let before = s[0..at].clone()
+    let after = s[at + 1..].clone()
+    "$before$after"
+}
+
+fn form_set_field(mut f: FormState, field: u8, move value: str) {
+    if field == 0 { f.title = value }
+    else if field == 1 { f.description = value }
+    else if field == 2 { f.tags = value }
+    else if field == 3 { f.priority = value }
+    else if field == 4 { f.due_date = value }
+}
+
+fn set_form_field(mut s: AppState, move value: str, new_cursor: u64) {
+    let f = s.form.field
+    form_set_field(mut s.form, f, value)
+    s.form.cursor = new_cursor
+}
+
+fn set_form_field_at(mut s: AppState, field: u8, move value: str) {
+    form_set_field(mut s.form, field, value)
+    s.form.cursor = field_text(s, field).len()
+}
+
+fn move_form_cursor(mut s: AppState, delta: i64) {
+    let len = field_text(s, s.form.field).len().to_i64()
+    let cur = s.form.cursor.to_i64()
+    let next = if delta < 0 {
+        if cur > 0 { cur - 1 } else { 0 }
+    } else {
+        if cur < len { cur + 1 } else { len }
+    }
+    s.form.cursor = next.to_u64()
+}
+
+fn form_field_step(mut s: AppState, delta: i64) {
+    let cur = s.form.field.to_i64()
+    let next = if delta < 0 {
+        if cur > 0 { cur - 1 } else { 4 }
+    } else {
+        if cur < 4 { cur + 1 } else { 0 }
+    }
+    let field = next.to_u8()
+    s.form.field = field
+    s.form.cursor = field_text(s, field).len()
+}
+
+fn normalize_priority_key(code: u32) -> Option<str> {
+    if code >= 65 && code <= 90 {
+        let lower = code + 32
+        if lower == 110 { return .Some("") }
+        if lower == 108 { return .Some("low") }
+        if lower == 109 { return .Some("med") }
+        if lower == 104 { return .Some("high") }
+    }
+    if code >= 97 && code <= 122 {
+        if code == 110 { return .Some("") }
+        if code == 108 { return .Some("low") }
+        if code == 109 { return .Some("med") }
+        if code == 104 { return .Some("high") }
+    }
+    .None
+}
+
+fn cycle_priority(cur: str, forward: bool) -> str {
+    if forward {
+        if cur == "" { "low" } else if cur == "low" { "med" } else if cur == "med" { "high" } else { "" }
+    } else {
+        if cur == "" { "high" } else if cur == "low" { "" } else if cur == "med" { "low" } else { "med" }
+    }
+}
+
+fn open_add_form(mut s: AppState) needs { std.sys.Clock } {
+    let f = empty_form()
+    s.form = FormState {
+        task_id: f.task_id,
+        parent_id: f.parent_id,
+        title: f.title,
+        description: f.description,
+        tags: f.tags,
+        priority: f.priority,
+        due_date: today_iso(),
+        field: 0,
+        cursor: 0,
+    }
+    s.mode = Mode.Add
+    s.status_msg = "Add task: fill fields, Ctrl+S to save"
+}
+
+fn open_add_subtask_form(mut s: AppState) needs { std.sys.Clock } {
+    let sel = selected_task_id(s)
+    match sel {
+        .None => { s.status_msg = "Select a task first" }
+        .Some(id) => {
+            match get_task_clone(s.store, id) {
+                .None => { s.status_msg = "Task not found" }
+                .Some(t) => {
+                    if t.parent_id != 0 {
+                        s.status_msg = "Can't add a subtask under a subtask"
+                    } else {
+                        s.form = FormState {
+                            task_id: -1,
+                            parent_id: t.id,
+                            title: "",
+                            description: "",
+                            tags: "",
+                            priority: "",
+                            due_date: today_iso(),
+                            field: 0,
+                            cursor: 0,
+                        }
+                        s.mode = Mode.Add
+                        s.status_msg = "Add subtask to: ${t.title}"
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn open_edit_form(mut s: AppState) {
+    let sel = selected_task_id(s)
+    match sel {
+        .None => { s.status_msg = "Select a task first" }
+        .Some(id) => {
+            match get_task_clone(s.store, id) {
+                .None => { s.status_msg = "Task not found" }
+                .Some(t) => {
+                    s.form = FormState {
+                        task_id: t.id,
+                        parent_id: t.parent_id,
+                        title: t.title.clone(),
+                        description: t.description.clone(),
+                        tags: t.tags.clone(),
+                        priority: t.priority.clone(),
+                        due_date: t.due_date.clone(),
+                        field: 0,
+                        cursor: t.title.len(),
+                    }
+                    s.mode = Mode.Edit
+                    s.status_msg = "Edit task #${t.id}"
+                },
+            }
+        },
+    }
+}
+
+fn save_form(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !check_db_fresh(mut s) { return }
+    let title = s.form.title.trim()
+    if title.len() == 0 {
+        s.status_msg = "Title is required"
+        s.form.field = 0
+        s.form.cursor = s.form.title.len()
+        return
+    }
+    let pri = s.form.priority.trim()
+    if !is_valid_priority(pri) {
+        s.status_msg = "Priority must be low, med, high, or empty"
+        s.form.field = 3
+        return
+    }
+    let due = s.form.due_date.trim()
+    if !is_valid_date(due) {
+        s.status_msg = "Due date must be a valid YYYY-MM-DD date"
+        s.form.field = 4
+        s.form.cursor = s.form.due_date.len()
+        return
+    }
+    let desc = s.form.description.trim()
+    let tags = s.form.tags.trim()
+    let prev_id = selected_task_id(s)
+    let prev_pos = s.selected
+
+    if s.mode == Mode.Edit {
+        let id = s.form.task_id
+        if !update_task(mut s.store, id, title, desc, tags, pri, due) {
+            s.status_msg = "Task not found"
+            return
+        }
+        if !commit_store(mut s) { reload_store(mut s); return }
+        s.status_msg = "Updated #$id"
+        restore_selection(mut s, prev_id, prev_pos)
+    } else {
+        let parent_id = s.form.parent_id
+        if parent_id != 0 {
+            match get_task_clone(s.store, parent_id) {
+                .None => { s.status_msg = "Parent task not found"; return }
+                .Some(p) => {
+                    if p.parent_id != 0 { s.status_msg = "Can't add a subtask under a subtask"; return }
+                },
+            }
+        }
+        let new_id = create_task(mut s.store, title, desc, tags, pri, due, parent_id)
+        if !commit_store(mut s) { reload_store(mut s); return }
+        if parent_id != 0 {
+            s.status_msg = "Created subtask #$new_id"
+        } else {
+            s.status_msg = "Created #$new_id"
+        }
+        restore_selection(mut s, .Some(new_id), prev_pos)
+    }
+    s.mode = Mode.Normal
+    s.form = empty_form()
+}
+
+fn toggle_done_selected(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !check_db_fresh(mut s) { return }
+    let sel = selected_task_id(s)
+    match sel {
+        .None => { s.status_msg = "Select a task first" }
+        .Some(id) => {
+            match get_task_clone(s.store, id) {
+                .None => { s.status_msg = "Task not found" }
+                .Some(t) => {
+                    let prev_pos = s.selected
+                    let new_status = if t.status == "done" { "open" } else { "done" }
+                    set_task_status(mut s.store, id, new_status)
+                    if !commit_store(mut s) { reload_store(mut s); return }
+                    s.status_msg = "#$id -> $new_status"
+                    if new_status == "done" {
+                        s.last_closed_id = id
+                    } else if s.last_closed_id == id {
+                        s.last_closed_id = -1
+                    }
+                    restore_selection(mut s, .Some(id), prev_pos)
+                },
+            }
+        },
+    }
+}
+
+fn undo_last_close(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !check_db_fresh(mut s) { return }
+    let id = s.last_closed_id
+    if id < 0 {
+        s.status_msg = "Nothing to undo"
+        return
+    }
+    match get_task_clone(s.store, id) {
+        .None => {
+            s.last_closed_id = -1
+            s.status_msg = "Task #$id no longer exists"
+        },
+        .Some(t) => {
+            if t.status != "done" {
+                s.last_closed_id = -1
+                s.status_msg = "#$id is already open"
+                return
+            }
+            let prev_pos = s.selected
+            set_task_status(mut s.store, id, "open")
+            if !commit_store(mut s) { reload_store(mut s); return }
+            s.last_closed_id = -1
+            s.status_msg = "Reopened #$id"
+            restore_selection(mut s, .Some(id), prev_pos)
+        },
+    }
+}
+
+fn open_delete_confirm(mut s: AppState) {
+    let sel = selected_task_id(s)
+    match sel {
+        .None => { s.status_msg = "Select a task first" }
+        .Some(id) => {
+            match get_task_clone(s.store, id) {
+                .None => { s.status_msg = "Task not found" }
+                .Some(t) => {
+                    s.confirm_id = id
+                    s.confirm_title = t.title.clone()
+                    s.mode = Mode.ConfirmDelete
+                },
+            }
+        },
+    }
+}
+
+fn do_delete(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !check_db_fresh(mut s) { return }
+    let id = s.confirm_id
+    let prev_pos = s.selected
+    if id > 0 {
+        let removed = delete_task(mut s.store, id)
+        if !removed {
+            s.status_msg = "Task not found"
+        } else if !commit_store(mut s) {
+            reload_store(mut s)
+        } else {
+            s.status_msg = "Deleted #$id"
+            if s.last_closed_id == id { s.last_closed_id = -1 }
+        }
+    }
+    s.mode = Mode.Normal
+    s.confirm_id = -1
+    s.confirm_title = ""
+    restore_selection(mut s, .None, prev_pos)
+}
+
+fn cycle_tag_filter(mut s: AppState) {
+    let tags = available_tags(s.store)
+    if tags.len() == 0 {
+        s.filter_tag = ""
+        s.status_msg = "No tags yet"
+        return
+    }
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < tags.len() {
+        if tags[i] == s.filter_tag { idx = i.to_i64() }
+        i += 1
+    }
+    let next: str = ""
+    if idx < 0 {
+        next = tags[0].clone()
+    } else if (idx + 1) < tags.len().to_i64() {
+        next = tags[(idx + 1).to_u64()].clone()
+    }
+    let msg = if next.len() == 0 { "Tag filter: off" } else { "Tag filter: $next" }
+    s.filter_tag = next
+    s.status_msg = msg
+    clamp_selection(mut s)
+}
+
+fn cycle_priority_filter(mut s: AppState) {
+    s.filter_priority = if s.filter_priority == "" { "low" }
+    else if s.filter_priority == "low" { "med" }
+    else if s.filter_priority == "med" { "high" }
+    else { "" }
+    s.status_msg = if s.filter_priority.len() == 0 { "Priority filter: off" } else { "Priority filter: ${s.filter_priority}" }
+    clamp_selection(mut s)
+}
+
+fn cycle_sort(mut s: AppState) {
+    s.sort = match s.sort {
+        SortKey.Id => SortKey.Due,
+        SortKey.Due => SortKey.Priority,
+        SortKey.Priority => SortKey.Id,
+    }
+    s.selected = 0
+    s.status_msg = "Sorted by: ${sort_name(s.sort)}"
+}
+
+fn clear_filters(mut s: AppState) {
+    s.search = ""
+    s.filter_tag = ""
+    s.filter_priority = ""
+    s.status_msg = "Filters cleared"
+    clamp_selection(mut s)
+}
+
+fn export_current_review(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !match s.tab { Tab.Review => true, _ => false } {
+        s.status_msg = "Export is available on the Review tab"
+        return
+    }
+    match export_review_file(s.store, s.review_months) {
+        .Ok(path) => { s.status_msg = "Exported $path" },
+        .Err(e) => { s.status_msg = e },
+    }
+}
+
+fn move_selection_by(mut s: AppState, delta: i64) {
+    let ids = visible_task_ids(s)
+    if ids.len() == 0 { s.selected = 0; return }
+    let cur = s.selected.to_i64()
+    let last = (ids.len() - 1).to_i64()
+    let next = if delta < 0 {
+        if cur + delta < 0 { 0 } else { cur + delta }
+    } else {
+        if cur + delta > last { last } else { cur + delta }
+    }
+    s.selected = next.to_u64()
+}
+
+fn scroll_review_by(mut s: AppState, delta: i64) needs { std.sys.Clock } {
+    let lines = review_lines(s.store, s.review_months)
+    let max_start = if lines.len() > REVIEW_WINDOW_H { lines.len() - REVIEW_WINDOW_H } else { 0 }
+    let cur = s.review_scroll.to_i64()
+    let next = if delta < 0 {
+        if cur + delta < 0 { 0 } else { cur + delta }
+    } else {
+        if cur + delta > max_start.to_i64() { max_start.to_i64() } else { cur + delta }
+    }
+    s.review_scroll = next.to_u64()
+}
+
+pub fn handle_event(mut s: AppState, ev: terminal.Event, _bytes: [u8]) -> tui.Action needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    // only handle key press/repeat
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+
+            match s.mode {
+                Mode.Help => {
+                    if code == terminal.KEY_ESCAPE || code == 63 || code == terminal.KEY_ENTER || code == 113 {
+                        s.mode = Mode.Normal
+                        return .Redraw
+                    }
+                    return .None
+                },
+                Mode.Search => { return handle_search_key(mut s, code, mods) },
+                Mode.ConfirmDelete => {
+                    if code == terminal.KEY_ESCAPE || code == 110 || code == 78 { // esc or n/N
+                        s.mode = Mode.Normal
+                        s.status_msg = "Cancelled"
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_ENTER || code == 121 || code == 89 { // enter or y/Y
+                        do_delete(mut s)
+                        return .Redraw
+                    }
+                    return .None
+                },
+                Mode.Add => { return handle_form_key(mut s, code, mods) }
+                Mode.Edit => { return handle_form_key(mut s, code, mods) }
+                Mode.Normal => {
+                    // quit
+                    if code == 113 && !ctrl { return .Quit } // q
+                    if ctrl && code == 99 { return .Quit } // ctrl-c
+
+                    // help
+                    if code == 63 { // ?
+                        s.mode = Mode.Help
+                        return .Redraw
+                    }
+                    if code == 47 && !ctrl { // /
+                        s.search = ""
+                        s.mode = Mode.Search
+                        s.status_msg = "Filter: type to search, Enter/Esc to apply"
+                        return .Redraw
+                    }
+                    if code == 70 { // F
+                        clear_filters(mut s)
+                        return .Redraw
+                    }
+                    if code == 116 && !ctrl { // t
+                        cycle_tag_filter(mut s)
+                        return .Redraw
+                    }
+                    if code == 112 && !ctrl { // p
+                        cycle_priority_filter(mut s)
+                        return .Redraw
+                    }
+                    if code == 118 && !ctrl { // v
+                        cycle_sort(mut s)
+                        return .Redraw
+                    }
+                    if code == 105 && !ctrl { // i
+                        s.detail = !s.detail
+                        s.status_msg = if s.detail { "Details shown for selected task" } else { "Details hidden" }
+                        return .Redraw
+                    }
+                    if code == 69 { // E
+                        export_current_review(mut s)
+                        return .Redraw
+                    }
+                    if code == 117 && !ctrl { // u
+                        undo_last_close(mut s)
+                        return .Redraw
+                    }
+
+                    // tabs
+                    if code == 111 { s.tab = Tab.Open; clamp_selection(mut s); return .Redraw } // o
+                    if code == 99 && !ctrl { s.tab = Tab.Closed; clamp_selection(mut s); return .Redraw } // c
+                    if code == 114 && !ctrl { s.tab = Tab.Review; s.review_scroll = 0; return .Redraw } // r
+
+                    // navigation
+                    if match s.tab { Tab.Review => true, _ => false } {
+                        if code == terminal.KEY_UP { scroll_review_by(mut s, -1); return .Redraw }
+                        if code == terminal.KEY_DOWN { scroll_review_by(mut s, 1); return .Redraw }
+                        if code == terminal.KEY_PAGE_UP { scroll_review_by(mut s, -12); return .Redraw }
+                        if code == terminal.KEY_PAGE_DOWN { scroll_review_by(mut s, 12); return .Redraw }
+                        if code == terminal.KEY_HOME { s.review_scroll = 0; return .Redraw }
+                        if code == terminal.KEY_END {
+                            let lines = review_lines(s.store, s.review_months)
+                            s.review_scroll = if lines.len() > REVIEW_WINDOW_H { lines.len() - REVIEW_WINDOW_H } else { 0 }
+                            return .Redraw
+                        }
+                    } else {
+                        if code == terminal.KEY_UP { move_selection_by(mut s, -1); return .Redraw }
+                        if code == terminal.KEY_DOWN { move_selection_by(mut s, 1); return .Redraw }
+                        if code == terminal.KEY_PAGE_UP { move_selection_by(mut s, -12); return .Redraw }
+                        if code == terminal.KEY_PAGE_DOWN { move_selection_by(mut s, 12); return .Redraw }
+                        if code == terminal.KEY_HOME { s.selected = 0; return .Redraw }
+                        if code == terminal.KEY_END {
+                            let ids = visible_task_ids(s)
+                            s.selected = if ids.len() > 0 { ids.len() - 1 } else { 0 }
+                            return .Redraw
+                        }
+                    }
+
+                    // actions
+                    if code == 97 { // a
+                        if match s.tab { Tab.Review => false, _ => true } { open_add_form(mut s); return .Redraw }
+                        s.status_msg = "Not available on the Review tab"
+                        return .Redraw
+                    }
+                    if code == 115 { // s
+                        if match s.tab { Tab.Review => false, _ => true } { open_add_subtask_form(mut s); return .Redraw }
+                        s.status_msg = "Not available on the Review tab"
+                        return .Redraw
+                    }
+                    if code == 101 { // e
+                        if match s.tab { Tab.Review => false, _ => true } { open_edit_form(mut s); return .Redraw }
+                        s.status_msg = "Not available on the Review tab"
+                        return .Redraw
+                    }
+                    if code == 100 { // d
+                        if match s.tab { Tab.Review => false, _ => true } { toggle_done_selected(mut s); return .Redraw }
+                        s.status_msg = "Not available on the Review tab"
+                        return .Redraw
+                    }
+                    if code == 120 { // x
+                        if match s.tab { Tab.Review => false, _ => true } { open_delete_confirm(mut s); return .Redraw }
+                        s.status_msg = "Not available on the Review tab"
+                        return .Redraw
+                    }
+                    if ctrl && code == 114 { // ctrl+r
+                        reload_store(mut s)
+                        return .Redraw
+                    }
+
+                    // tab navigation with left/right arrows
+                    if code == terminal.KEY_LEFT {
+                        s.tab = match s.tab { Tab.Open => Tab.Review, Tab.Closed => Tab.Open, Tab.Review => Tab.Closed }
+                        if match s.tab { Tab.Review => true, _ => false } { clamp_review_scroll(mut s) } else { clamp_selection(mut s) }
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_RIGHT {
+                        s.tab = match s.tab { Tab.Open => Tab.Closed, Tab.Closed => Tab.Review, Tab.Review => Tab.Open }
+                        if match s.tab { Tab.Review => true, _ => false } { clamp_review_scroll(mut s) } else { clamp_selection(mut s) }
+                        return .Redraw
+                    }
+
+                    // review window
+                    if match s.tab { Tab.Review => true, _ => false } {
+                        if code == 91 || code == 45 { // [ or -
+                            s.review_months = if s.review_months == 12 { 6 } else { 3 }
+                            s.review_scroll = 0
+                            return .Redraw
+                        }
+                        if code == 93 || code == 61 { // ] or =
+                            s.review_months = if s.review_months == 3 { 6 } else { 12 }
+                            s.review_scroll = 0
+                            return .Redraw
+                        }
+                    }
+                    return .None
+                },
+            }
+        },
+        _ => { return .None }
+    }
+}
+
+fn handle_search_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 99 { return .Quit }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+        s.mode = Mode.Normal
+        s.status_msg = if s.search.len() == 0 { "Filter cleared" } else { "Filter: ${s.search}" }
+        clamp_selection(mut s)
+        return .Redraw
+    }
+    if ctrl && (code == 117 || code == 85) { // ctrl+u
+        s.search = ""
+        return .Redraw
+    }
+    if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
+        if s.search.len() > 0 {
+            let n = s.search.len() - 1
+            s.search = s.search[0..n].clone()
+        }
+        return .Redraw
+    }
+    if !ctrl && is_printable(code) {
+        let c = char_from_code(code)
+        s.search.push(c)
+        return .Redraw
+    }
+    .None
+}
+
+fn handle_form_key(mut s: AppState, code: u32, mods: u8) -> tui.Action needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+
+    if code == terminal.KEY_ESCAPE {
+        s.mode = Mode.Normal
+        s.form = empty_form()
+        s.status_msg = "Cancelled"
+        return .Redraw
+    }
+    if ctrl && code == 99 { return .Quit }
+    if ctrl && (code == 115 || code == 83) { // ctrl+s
+        save_form(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_TAB && shift {
+        form_field_step(mut s, -1)
+        return .Redraw
+    }
+    if code == terminal.KEY_TAB || code == terminal.KEY_DOWN {
+        form_field_step(mut s, 1)
+        return .Redraw
+    }
+    if code == terminal.KEY_UP {
+        form_field_step(mut s, -1)
+        return .Redraw
+    }
+    if code == terminal.KEY_HOME {
+        s.form.cursor = 0
+        return .Redraw
+    }
+    if code == terminal.KEY_END {
+        s.form.cursor = field_text(s, s.form.field).len()
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if shift && s.form.field == 1 {
+            let cur = field_text(s, 1)
+            let at = s.form.cursor
+            set_form_field(mut s, insert_at(cur, at, "\n"), at + 1)
+            return .Redraw
+        }
+        if s.form.field < 4 {
+            form_field_step(mut s, 1)
+            return .Redraw
+        } else {
+            save_form(mut s)
+            return .Redraw
+        }
+    }
+    if ctrl && (code == 117 || code == 85) { // ctrl+u clear field
+        set_form_field(mut s, "", 0)
+        return .Redraw
+    }
+
+    // priority selector (dropdown-like)
+    if s.form.field == 3 {
+        if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == 32 {
+            let cur = s.form.priority.clone()
+            s.form.priority = cycle_priority(cur, code != terminal.KEY_LEFT)
+            return .Redraw
+        }
+        if !ctrl {
+            match normalize_priority_key(code) {
+                .Some(v) => { s.form.priority = v; return .Redraw },
+                .None => {}
+            }
+        }
+        if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
+            s.form.priority = ""
+            return .Redraw
+        }
+        if !ctrl && is_printable(code) { return .None }
+    }
+
+    // text input with cursor
+    if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
+        let cur = field_text(s, s.form.field)
+        let at = s.form.cursor
+        if code == terminal.KEY_BACKSPACE {
+            if at > 0 {
+                set_form_field(mut s, remove_at(cur, at - 1), at - 1)
+            }
+        } else if at < cur.len() {
+            set_form_field(mut s, remove_at(cur, at), at)
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_LEFT { move_form_cursor(mut s, -1); return .Redraw }
+    if code == terminal.KEY_RIGHT { move_form_cursor(mut s, 1); return .Redraw }
+
+    if !ctrl && is_printable(code) {
+        let f = s.form.field
+        if f == 4 && !((code >= 48 && code <= 57) || code == 45) {
+            return .None
+        }
+        let cur = field_text(s, f)
+        let at = s.form.cursor
+        // replace the suggested date when typing over a full 10-char value
+        let base: str = if f == 4 && cur.len() >= 10 { "" } else { cur.clone() }
+        let pos: u64 = if f == 4 && cur.len() >= 10 { 0 } else { at }
+        set_form_field(mut s, insert_at(base, pos, char_from_code(code)), pos + 1)
+        return .Redraw
+    }
+    .None
+}
+
+pub fn handle_msg(mut s: AppState, move msg: Msg) -> tui.Action needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match move msg {
+        Msg.Noop => .None,
+        Msg.TabOpen => { s.tab = Tab.Open; clamp_selection(mut s); .Redraw },
+        Msg.TabClosed => { s.tab = Tab.Closed; clamp_selection(mut s); .Redraw },
+        Msg.TabReview => { s.tab = Tab.Review; clamp_review_scroll(mut s); .Redraw },
+        Msg.Select { id } => {
+            let ids = visible_task_ids(s)
+            let i: u64 = 0
+            while i < ids.len() {
+                if ids[i] == id { s.selected = i; return .Redraw }
+                i += 1
+            }
+            .None
+        },
+        Msg.ReviewMonths { months } => {
+            s.review_months = months
+            s.review_scroll = 0
+            .Redraw
+        },
+        Msg.DoAdd => {
+            if match s.tab { Tab.Review => false, _ => true } { open_add_form(mut s) }
+            .Redraw
+        },
+        Msg.DoSubtask => {
+            if match s.tab { Tab.Review => false, _ => true } { open_add_subtask_form(mut s) }
+            .Redraw
+        },
+        Msg.DoToggle => {
+            if match s.tab { Tab.Review => false, _ => true } { toggle_done_selected(mut s) }
+            .Redraw
+        },
+        Msg.DoEdit => {
+            if match s.tab { Tab.Review => false, _ => true } { open_edit_form(mut s) }
+            .Redraw
+        },
+        Msg.DoDelete => {
+            if match s.tab { Tab.Review => false, _ => true } { open_delete_confirm(mut s) }
+            .Redraw
+        },
+        Msg.DoRefresh => { reload_store(mut s); .Redraw },
+        Msg.DoQuit => .Quit,
+        Msg.UndoClose => { undo_last_close(mut s); .Redraw },
+        Msg.CycleSort => { cycle_sort(mut s); .Redraw },
+        Msg.ClearFilters => { clear_filters(mut s); .Redraw },
+        Msg.ConfirmYes => { do_delete(mut s); .Redraw },
+        Msg.ConfirmNo => { s.mode = Mode.Normal; s.confirm_id = -1; s.confirm_title = ""; s.status_msg = "Cancelled"; .Redraw },
+        Msg.ExportReview => { export_current_review(mut s); .Redraw },
+        Msg.ToggleHelp => {
+            s.mode = match s.mode { Mode.Help => Mode.Normal, _ => Mode.Help }
+            .Redraw
+        },
+        Msg.ToggleDetail => { s.detail = !s.detail; .Redraw },
+    }
+}
