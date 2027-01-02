@@ -21,18 +21,6 @@ pub fn db_path() -> str needs { std.sys.Env } {
     std.path.join(data_dir(), "tasks.db")
 }
 
-fn json_path() -> str needs { std.sys.Env } {
-    std.path.join(data_dir(), "tasks.json")
-}
-
-fn load_legacy_json_store() -> Option<Store> needs { std.sys.Env, std.sys.Fs } {
-    let path = json_path()
-    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !exists { return .None }
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
-    try { .Some(std.json.decode<Store>(text)?) } catch { _ => .None }
-}
-
 pub fn ensure_dir() needs { std.sys.Fs, std.sys.Env } {
     let dir = data_dir()
     let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
@@ -97,18 +85,6 @@ fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.
 
 pub fn load_store() -> Result<Store, str> needs { std.sys.Env, std.sys.Fs } {
     ensure_dir()
-    let path = db_path()
-    let db_exists = try { std.sys.Fs.exists(path)? } catch { _ => return .Err("cannot check tasks.db") }
-    if !db_exists {
-        match load_legacy_json_store() {
-            .Some(s) => {
-                if !save_store(s) {
-                    return .Err("cannot migrate tasks.json to tasks.db")
-                }
-            },
-            .None => {}
-        }
-    }
     read_db_store()
 }
 

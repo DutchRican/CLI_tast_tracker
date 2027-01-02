@@ -3,16 +3,21 @@ namespace app
 // ===================== event handling =====================
 
 fn is_printable(code: u32) -> bool {
-    code >= 32 && code <= 126
+    // Accept all printable Unicode code points
+    // Reject control characters (below U+0020, U+007F, U+0080–U+009F), surrogates (U+D800–U+DFFF), and above U+10FFFF
+    if code < 0x0020 { return false }   // control codes
+    if code == 0x007F { return false }  // DEL
+    if (0x0080 <= code && code <= 0x009F) { return false }  // control codes
+    if (0xD800 <= code && code <= 0xDFFF) { return false }  // surrogates
+    if code > 0x10FFFF { return false }
+    // Printable: everything else (including CJK, accented, etc.)
+    true
 }
 
 fn char_from_code(code: u32) -> str {
-    if code >= 32 && code <= 126 {
-        let b = code.to_u8()
-        try { std.text.from_utf8_slice([b])? } catch { std.Malformed { .. } => "" }
-    } else {
-        ""
-    }
+    if !is_printable(code) { return "" }
+    // Use from_scalar to convert u32 to string for all printable Unicode code points
+    std.text.from_scalar(code)
 }
 
 fn insert_at(move s: str, at: u64, piece: str) -> str {
@@ -23,10 +28,82 @@ fn insert_at(move s: str, at: u64, piece: str) -> str {
 }
 
 fn remove_at(move s: str, at: u64) -> str {
+    // Remove the code point at byte offset `at` (which is assumed to be on a code-point boundary).
+    // Returns the string with that whole code point removed.
     if at >= s.len() { return s }
+    let decoded = std.text.decode_char(s, at)
+    let byte_len = decoded.len
+    let end = at + byte_len
+    if end > s.len() { return s }
     let before = s[0..at].clone()
-    let after = s[at + 1..].clone()
+    let after = s[end..].clone()
     "$before$after"
+}
+
+fn char_count(s: str) -> u64 {
+    std.text.char_count(s)
+}
+
+fn handle_form_key_unicode_insert(field_s: str, at: u64, code: u32) -> (str, u64) {
+    // Insert a Unicode character at position `at` (byte offset), return (new_string, new_cursor)
+    if !is_printable(code) { return (field_s.clone(), at) }
+    let char_str = char_from_code(code)
+    let new_s = insert_at(field_s.clone(), at, char_str)
+    // advance cursor by byte length of inserted string
+    let new_cursor = at + char_str.len()
+    (new_s, new_cursor)
+}
+
+// Move cursor left one code point from position cur
+fn cursor_left(cur: u64, field_s: str) -> u64 {
+    if cur == 0 { return 0 }
+    let decoded = std.text.decode_char(field_s, cur - 1)
+    let byte_len = decoded.len
+    let new_cur = cur - byte_len
+    if new_cur < 0 { 0 } else { new_cur }
+}
+
+// Move cursor right one code point from position cur
+fn cursor_right(cur: u64, field_s: str, field_len: u64) -> u64 {
+    if cur >= field_len { return field_len }
+    let decoded = std.text.decode_char(field_s, cur)
+    let byte_len = decoded.len
+    let new_cur = cur + byte_len
+    if new_cur > field_len { field_len } else { new_cur }
+}
+
+// Remove the whole code point at the cursor position (cursor is on a code-point boundary)
+fn delete_code_point_at(field_s: str, cursor: u64) -> str {
+    if cursor > field_s.len() { return field_s.clone() }
+    // Special case: cursor at end of string = delete last code point
+    if cursor >= field_s.len() {
+        // Use floor_char_boundary to find the last code point boundary
+        let last_boundary = std.text.floor_char_boundary(field_s, field_s.len() - 1)
+        let new_s = field_s[0..last_boundary].clone()
+        return new_s
+    }
+    let decoded = std.text.decode_char(field_s, cursor)
+    let byte_len = decoded.len
+    let end = cursor + byte_len
+    if end > field_s.len() { return field_s.clone() }
+    let before = field_s[0..cursor].clone()
+    let after = field_s[end..].clone()
+    "$before$after"
+}
+
+// Remove the last code point from a search string
+fn remove_last_code_point(search: str) -> str {
+    if search.len() == 0 { return search.clone() }
+    // Find the start of the last code point
+    let last_byte = search.len() - 1
+    let decoded = std.text.decode_char(search, last_byte)
+    let byte_len = decoded.len
+    let start = search.len() - byte_len
+    if start > 0 && start < search.len() {
+        search[0..start].clone()
+    } else {
+        search
+    }
 }
 
 fn form_set_field(mut f: FormState, field: u8, move value: str) {
@@ -49,12 +126,17 @@ fn set_form_field_at(mut s: AppState, field: u8, move value: str) {
 }
 
 fn move_form_cursor(mut s: AppState, delta: i64) {
-    let len = field_text(s, s.form.field).len().to_i64()
+    let field_s = field_text(s, s.form.field)
+    let field_len = field_s.len().to_i64()
     let cur = s.form.cursor.to_i64()
     let next = if delta < 0 {
-        if cur > 0 { cur - 1 } else { 0 }
+        // Move Left: one code point to the left
+        let new_cur = cursor_left(cur.to_u64(), field_s).to_i64()
+        if new_cur < 0 { 0 } else { new_cur }
     } else {
-        if cur < len { cur + 1 } else { len }
+        // Move Right: one code point to the right
+        let new_cur = cursor_right(cur.to_u64(), field_s, field_len.to_u64()).to_i64()
+        if new_cur > field_len { field_len } else { new_cur }
     }
     s.form.cursor = next.to_u64()
 }
@@ -237,17 +319,21 @@ fn toggle_done_selected(mut s: AppState) needs { std.sys.Clock, std.sys.Env, std
         .None => { s.status_msg = "Select a task first" }
         .Some(id) => {
             match get_task_clone(s.store, id) {
-                .None => { s.status_msg = "Task not found" }
+                .None => { s.last_closed_id = -1; s.status_msg = "Task #$id no longer exists" }
                 .Some(t) => {
                     let prev_pos = s.selected
-                    let new_status = if t.status == "done" { "open" } else { "done" }
-                    set_task_status(mut s.store, id, new_status)
-                    if !commit_store(mut s) { reload_store(mut s); return }
-                    s.status_msg = "#$id -> $new_status"
-                    if new_status == "done" {
-                        s.last_closed_id = id
-                    } else if s.last_closed_id == id {
+                    if t.status == "done" {
+                        // Task is done, reopen it
+                        set_task_status(mut s.store, id, "open")
+                        if !commit_store(mut s) { reload_store(mut s); return }
                         s.last_closed_id = -1
+                        s.status_msg = "Reopened #$id"
+                    } else {
+                        // Task is open, mark it done
+                        set_task_status(mut s.store, id, "done")
+                        if !commit_store(mut s) { reload_store(mut s); return }
+                        s.last_closed_id = id
+                        s.status_msg = "#$id -> done"
                     }
                     restore_selection(mut s, .Some(id), prev_pos)
                 },
@@ -595,10 +681,7 @@ fn handle_search_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
         return .Redraw
     }
     if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
-        if s.search.len() > 0 {
-            let n = s.search.len() - 1
-            s.search = s.search[0..n].clone()
-        }
+        s.search = remove_last_code_point(s.search)
         return .Redraw
     }
     if !ctrl && is_printable(code) {
@@ -687,13 +770,16 @@ fn handle_form_key(mut s: AppState, code: u32, mods: u8) -> tui.Action needs { s
     // text input with cursor
     if code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
         let cur = field_text(s, s.form.field)
-        let at = s.form.cursor
+        // Use delete_code_point_at which removes the whole code point at the cursor boundary
         if code == terminal.KEY_BACKSPACE {
-            if at > 0 {
-                set_form_field(mut s, remove_at(cur, at - 1), at - 1)
+            if s.form.cursor > 0 {
+                set_form_field(mut s, delete_code_point_at(cur, s.form.cursor), delete_code_point_at(cur, s.form.cursor).len())
             }
-        } else if at < cur.len() {
-            set_form_field(mut s, remove_at(cur, at), at)
+        } else {
+            // Delete at cursor position
+            if s.form.cursor < cur.len() {
+                set_form_field(mut s, delete_code_point_at(cur, s.form.cursor), delete_code_point_at(cur, s.form.cursor).len())
+            }
         }
         return .Redraw
     }
@@ -705,12 +791,15 @@ fn handle_form_key(mut s: AppState, code: u32, mods: u8) -> tui.Action needs { s
         if f == 4 && !((code >= 48 && code <= 57) || code == 45) {
             return .None
         }
-        let cur = field_text(s, f)
+        let field_s = field_text(s, f)
         let at = s.form.cursor
         // replace the suggested date when typing over a full 10-char value
-        let base: str = if f == 4 && cur.len() >= 10 { "" } else { cur.clone() }
-        let pos: u64 = if f == 4 && cur.len() >= 10 { 0 } else { at }
-        set_form_field(mut s, insert_at(base, pos, char_from_code(code)), pos + 1)
+        let base: str = if f == 4 && char_count(field_s) >= 10 { "" } else { field_s.clone() }
+        let pos: u64 = if f == 4 && char_count(field_s) >= 10 { 0 } else { at }
+        let char_str = char_from_code(code)
+        // Use handle_form_key_unicode_insert for proper code-point-aware insertion
+        let (new_s, new_cursor) = handle_form_key_unicode_insert(field_s, pos, code)
+        set_form_field(mut s, new_s, new_cursor)
         return .Redraw
     }
     .None

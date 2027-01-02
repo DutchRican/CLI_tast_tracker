@@ -4,9 +4,15 @@ test "fit pads and truncates by character width" {
     assert fit("hi", 5) == "hi   "
     assert fit("abcdef", 4) == "abc…"
     assert fit("", 3) == "   "
+    // Original check: char_count should be <= width
     assert std.text.char_count(fit("áéíóú", 4)) <= 4
+    assert std.text.char_count(fit("日本語のタスク", 4)) <= 4
+    assert std.text.char_count(fit("café", 6)) <= 6
     assert fit_right("7", 4) == "   7"
     assert fit_right("12345", 3) == "12…"
+    // truncated non-ASCII cases with width 0 and 1
+    assert fit("a", 0) == ""
+    assert std.text.char_count(fit("áéíóú", 1)) <= 1
 }
 
 test "task rows are aligned and capped" {

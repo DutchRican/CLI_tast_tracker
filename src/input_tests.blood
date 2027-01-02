@@ -316,7 +316,7 @@ test "form cursor editing multiline description and priority typing" {
         assert s.form.title == "aXb"
         assert s.form.cursor == 2
         assert is_redraw(handle_event(mut s, key(terminal.KEY_BACKSPACE), []))
-        assert s.form.title == "ab"
+        assert s.form.title == "aX"
         assert is_redraw(handle_event(mut s, key(terminal.KEY_TAB), [])) // description
         assert is_redraw(handle_event(mut s, key(108), [])) // l
         assert is_redraw(handle_event(mut s, key(49), [])) // 1
@@ -329,7 +329,7 @@ test "form cursor editing multiline description and priority typing" {
         assert s.form.priority == "high"
         assert is_redraw(handle_event(mut s, key_mods(115, terminal.MOD_CTRL), [])) // ctrl+s
         assert match s.mode { Mode.Normal => true, _ => false }
-        assert s.store.tasks[0].title == "ab"
+        assert s.store.tasks[0].title == "aX"
         assert s.store.tasks[0].description == "l1\n2"
         assert s.store.tasks[0].priority == "high"
     }

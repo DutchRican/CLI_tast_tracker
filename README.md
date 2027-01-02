@@ -136,7 +136,7 @@ All source files share the `app` namespace:
 |------|----------|
 | `src/app.blood` | entry point (`app.main`) |
 | `src/model.blood` | `Task` / `Store` types and in-memory operations |
-| `src/store.blood` | SQLite persistence, legacy JSON migration, DB fingerprinting, review export |
+| `src/store.blood` | SQLite persistence, DB fingerprinting, review export |
 | `src/time.blood` | timestamps and validation/formatting helpers |
 | `src/review.blood` | completed-work report generation |
 | `src/ui.blood` | app state, filtering/sorting, tab visibility, rendering |

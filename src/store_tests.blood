@@ -46,36 +46,6 @@ test "sqlite save and load round trip" {
     }
 }
 
-test "legacy json store migrates to sqlite" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
-        std.sys.Env.Test.set("TASK_TRACKER_DIR", "/tt")
-        let legacy = empty_store()
-        legacy.tasks.push(Task {
-            id: 7,
-            parent_id: 0,
-            title: "Old task",
-            description: "from json",
-            tags: "legacy",
-            priority: "low",
-            due_date: "2026-01-02",
-            status: "open",
-            created_at: "2026-01-01T00:00:00Z",
-            closed_at: "",
-        })
-        legacy.next_id = 8
-        let text = std.json.encode<Store>(legacy)
-        ensure_dir()
-        std.sys.Fs.write("/tt/tasks.json", std.bytes.of_str(text))?
-
-        let loaded = unwrap_store(load_store())
-        assert loaded.tasks.len() == 1
-        assert loaded.tasks[0].id == 7
-        assert loaded.tasks[0].title == "Old task"
-        assert loaded.next_id == 8
-        assert std.sys.Fs.exists(db_path())?
-    }
-}
-
 test "empty data dir starts empty" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("TASK_TRACKER_DIR", "/fresh")
